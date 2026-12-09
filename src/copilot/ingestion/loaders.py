@@ -59,9 +59,9 @@ def load_markdown(path: Path, metadata_overrides: dict[str, Any] | None = None) 
     raw = path.read_text(encoding="utf-8")
     metadata: dict[str, Any] = {
         "source": path.name,
-        "doc_type": "runbook",
-        "department": "platform",
-        "service": "general",
+        "doc_type": "policy",
+        "department": "hr",
+        "category": "general",
         "version": "1.0",
         "file_type": "markdown",
     }
@@ -101,11 +101,12 @@ def load_markdown(path: Path, metadata_overrides: dict[str, Any] | None = None) 
 def load_pdf(path: Path, metadata_overrides: dict[str, Any] | None = None) -> LoadedDocument:
     """Parse technical PDF via pypdf, preserving exact 1-indexed page numbers."""
     reader = PdfReader(str(path))
+    default_cat = "benefits" if "benefit" in path.name.lower() else "general"
     metadata: dict[str, Any] = {
         "source": path.name,
-        "doc_type": "architecture",
-        "department": "platform",
-        "service": "general",
+        "doc_type": "handbook",
+        "department": "hr",
+        "category": default_cat,
         "version": "1.0",
         "file_type": "pdf",
     }

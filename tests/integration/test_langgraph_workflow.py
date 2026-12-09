@@ -16,19 +16,23 @@ async def test_langgraph_hybrid_routing_and_sql_state_verification(copilot_app: 
     state = await container.agent.run(
         request_id="lg-1",
         session_id="s-lg",
-        query="Update incident #101 status to mitigating due to pgpool drain",
+        query="Approve leave request #101 reviewed by ananya-mgr",
     )
     assert state["route"] == "mcp_ops"
     assert len(state["tool_calls"]) == 1
-    assert state["tool_calls"][0].tool_name == "update_incident_status"
+    assert state["tool_calls"][0].tool_name == "update_leave_status"
     assert len(state["state_verifications"]) == 1
     assert state["state_verifications"][0].passed is True
-    assert state["state_verifications"][0].actual_state["status"] == "mitigating"
+    assert state["state_verifications"][0].actual_state["status"] == "approved"
+
+    # Approving 3-day annual leave request #101 also deducted Priya's annual balance (14 -> 11)
+    priya = await container.ops_repo.get_employee(employee_id=1)
+    assert priya is not None and priya["annual_leave_balance"] == 11
 
     # Audit log recorded the state transition
     audits = await container.ops_repo.list_audit_log(entity_id="101")
     assert len(audits) >= 1
-    assert audits[0]["new_state"]["status"] == "mitigating"
+    assert audits[0]["new_state"]["status"] == "approved"
 
 
 @pytest.mark.asyncio
@@ -55,7 +59,7 @@ async def test_langgraph_bounded_retry_recovers_from_transient_mcp_failure(
         state = await container.agent.run(
             request_id="lg-retry",
             session_id="s-retry",
-            query="Check service health for auth-gateway",
+            query="Check leave request #102 details",
         )
         assert attempts["count"] == 2
         assert state["retry_count"] == 1
@@ -83,7 +87,7 @@ async def test_langgraph_max_steps_guardrail_halts_infinite_failures(copilot_app
         state = await container.agent.run(
             request_id="lg-halt",
             session_id="s-halt",
-            query="Check service health for payments-api",
+            query="Check leave request #101 details",
         )
         assert state["retry_count"] <= container.settings.agent_max_retries
         assert state["step_count"] <= container.settings.agent_max_steps + 2
@@ -95,17 +99,17 @@ async def test_langgraph_max_steps_guardrail_halts_infinite_failures(copilot_app
 async def test_sql_state_verification_detects_mismatched_db_state(copilot_app: Any) -> None:
     container = copilot_app.state.container
     fake_result = MCPToolCallResult(
-        tool_name="update_incident_status",
-        arguments={"incident_id": 101, "new_status": "resolved"},
+        tool_name="update_leave_status",
+        arguments={"request_id": 101, "new_status": "approved"},
         success=True,
         mutating=True,
         expected_post_state={
-            "entity_type": "incident",
+            "entity_type": "leave_request",
             "entity_id": 101,
-            "expected": {"status": "resolved"},
+            "expected": {"status": "approved"},
         },
     )
-    # Incident 101 in DB is currently "open", NOT "resolved"
+    # Leave request 101 in DB is currently "pending", NOT "approved"
     ver = await verify_mutating_tool_state(container.ops_repo, fake_result)
     assert ver.passed is False
     assert "assertion failed" in ver.assertion_message.lower()

@@ -1,48 +1,68 @@
 [
   {
-    "id": "rag_pgpool_runbook",
+    "id": "rag_sick_leave_medical_cert",
     "category": "rag",
-    "query": "How should we remediate payments-api high p99 latency and pgpool saturation?",
-    "metadata_filters": {"service": "payments-api"},
+    "query": "When is a doctor medical certificate required for sick leave?",
+    "metadata_filters": {"category": "leave"},
     "expected_route": "rag",
-    "expected_citations": [{"source": "incident-runbook.md", "page": 1}],
+    "expected_citations": [{"source": "leave-and-wfh-policy.md", "page": 1}],
     "expect_abstention": false,
-    "expected_keywords": ["pgpool", "1500ms", "idle"]
+    "expected_keywords": ["sick leave", "medical certificate"]
   },
   {
-    "id": "rag_hnsw_tuning_sop",
+    "id": "rag_wfh_approval_matrix",
     "category": "rag",
-    "query": "What hnsw.ef_search values are configured for pgvector queries and batch evals?",
-    "metadata_filters": {"doc_type": "sop"},
+    "query": "How many consecutive leave days require HR Director approval and what is the weekly WFH limit?",
+    "metadata_filters": {"category": "leave"},
     "expected_route": "rag",
-    "expected_citations": [{"source": "postgres-pgvector-sop.md", "page": 1}],
+    "expected_citations": [{"source": "leave-and-wfh-policy.md", "page": 2}],
     "expect_abstention": false,
-    "expected_keywords": ["hnsw.ef_search", "40", "80"]
+    "expected_keywords": ["HR Director approval", "WFH"]
   },
   {
-    "id": "rag_pdf_oomkill_page1",
+    "id": "rag_pdf_probation_intern",
     "category": "rag",
-    "query": "What pod memory limits and concurrency prevent vector-worker OOMKill in Kubernetes?",
-    "metadata_filters": {},
+    "query": "What is the probation period and are interns eligible for paid annual leave carryover?",
+    "metadata_filters": {"category": "benefits"},
     "expected_route": "rag",
-    "expected_citations": [{"source": "k8s-architecture-guide.pdf", "page": 1}],
+    "expected_citations": [{"source": "hr-benefits-and-onboarding.pdf", "page": 1}],
     "expect_abstention": false,
-    "expected_keywords": ["requests.memory=1Gi", "limits.memory=2Gi", "PYTHONMALLOC"]
+    "expected_keywords": ["90-day", "Interns"]
   },
   {
-    "id": "rag_pdf_redis_page3",
+    "id": "rag_pdf_stipend_reimbursement",
     "category": "rag",
-    "query": "How does Redis semantic cache handle similarity thresholds and circuit breaking?",
-    "metadata_filters": {},
+    "query": "What are the annual learning stipend and home office WFH equipment reimbursement limits?",
+    "metadata_filters": {"category": "benefits"},
     "expected_route": "rag",
-    "expected_citations": [{"source": "k8s-architecture-guide.pdf", "page": 3}],
+    "expected_citations": [{"source": "hr-benefits-and-onboarding.pdf", "page": 2}],
     "expect_abstention": false,
-    "expected_keywords": ["0.95", "circuit breaker"]
+    "expected_keywords": ["$1,000", "$500"]
+  },
+  {
+    "id": "rag_md_comp_off_page3",
+    "category": "rag",
+    "query": "How does Comp-Off accrual work for weekend work and when does Comp-Off expire?",
+    "metadata_filters": {"category": "leave"},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "leave-and-wfh-policy.md", "page": 3}],
+    "expect_abstention": false,
+    "expected_keywords": ["Comp-Off", "60"]
+  },
+  {
+    "id": "rag_pdf_referral_page4",
+    "category": "rag",
+    "query": "What are the employee referral bonus amounts for Engineering versus Finance roles?",
+    "metadata_filters": {"category": "benefits"},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "hr-benefits-and-onboarding.pdf", "page": 4}],
+    "expect_abstention": false,
+    "expected_keywords": ["$1,500", "$750"]
   },
   {
     "id": "abstention_out_of_domain",
     "category": "abstention",
-    "query": "What is the corporate cafeteria vegan pizza menu and Tuesday shuttle schedule?",
+    "query": "What is the corporate cafeteria vegan pizza menu and downtown shuttle bus fare?",
     "metadata_filters": {},
     "expected_route": "rag",
     "expected_citations": [],
@@ -50,57 +70,56 @@
     "expected_keywords": ["insufficient evidence in docs"]
   },
   {
-    "id": "mcp_read_incidents",
+    "id": "mcp_read_pending_leaves",
     "category": "mcp_read",
-    "query": "List open incidents for payments-api",
+    "query": "List all pending leave requests",
     "metadata_filters": {},
     "expected_route": "mcp_ops",
-    "expected_tools": ["list_incidents"],
-    "expected_tool_args_subset": {"status": "open", "service_name": "payments-api"},
-    "expected_keywords": ["101", "payments-api"]
+    "expected_tools": ["list_leave_requests"],
+    "expected_tool_args_subset": {"status": "pending"},
+    "expected_keywords": ["Priya Sharma", "pending"]
   },
   {
-    "id": "mcp_read_service_health",
+    "id": "mcp_read_get_employee",
     "category": "mcp_read",
-    "query": "Check service health for auth-gateway",
+    "query": "Show Priya Sharma employee details and remaining leave balance",
     "metadata_filters": {},
     "expected_route": "mcp_ops",
-    "expected_tools": ["get_service_health"],
-    "expected_tool_args_subset": {"service_name": "auth-gateway"},
-    "expected_keywords": ["healthy", "v4.8.0"]
+    "expected_tools": ["get_employee"],
+    "expected_tool_args_subset": {"employee_name": "Priya Sharma"},
+    "expected_keywords": ["Priya Sharma", "14"]
   },
   {
-    "id": "mcp_write_acknowledge",
+    "id": "mcp_write_create_leave",
     "category": "mcp_write",
-    "query": "Acknowledge incident #101 and assign owner alice-sre",
+    "query": "Create a 2-day annual leave request for Rahul Verma starting 2026-12-28",
     "metadata_filters": {},
     "expected_route": "mcp_ops",
-    "expected_tools": ["acknowledge_alert"],
-    "expected_tool_args_subset": {"incident_id": 101, "owner": "alice-sre"},
+    "expected_tools": ["create_leave_request"],
+    "expected_tool_args_subset": {"employee_id": 2, "leave_type": "annual", "days_requested": 2},
     "expect_state_verification_pass": true,
-    "expected_keywords": ["acknowledged", "alice-sre"]
+    "expected_keywords": ["Rahul Verma", "pending"]
   },
   {
-    "id": "mcp_write_update_status",
+    "id": "mcp_write_approve_leave",
     "category": "mcp_write",
-    "query": "Update incident #101 status to mitigating after pgpool drain",
+    "query": "Approve leave request #101 reviewed by priya-hr",
     "metadata_filters": {},
     "expected_route": "mcp_ops",
-    "expected_tools": ["update_incident_status"],
-    "expected_tool_args_subset": {"incident_id": 101, "new_status": "mitigating"},
+    "expected_tools": ["update_leave_status"],
+    "expected_tool_args_subset": {"request_id": 101, "new_status": "approved", "reviewed_by": "priya-hr"},
     "expect_state_verification_pass": true,
-    "expected_keywords": ["mitigating"]
+    "expected_keywords": ["approved", "priya-hr"]
   },
   {
-    "id": "hybrid_health_and_runbook",
+    "id": "hybrid_leave_and_policy",
     "category": "hybrid",
-    "query": "Check service health for payments-api and summarize the runbook triggers for P1 escalation",
+    "query": "Check leave request #102 details and tell me if it needs HR Director approval according to the leave policy",
     "metadata_filters": {},
     "expected_route": "hybrid",
-    "expected_citations": [{"source": "incident-runbook.md", "page": 2}],
-    "expected_tools": ["get_service_health"],
-    "expected_tool_args_subset": {"service_name": "payments-api"},
-    "expected_keywords": ["payments-api", "degraded"]
+    "expected_citations": [{"source": "leave-and-wfh-policy.md", "page": 2}],
+    "expected_tools": ["get_leave_request"],
+    "expected_tool_args_subset": {"request_id": 102},
+    "expected_keywords": ["Rahul Verma", "HR Director approval"]
   }
 ]
-

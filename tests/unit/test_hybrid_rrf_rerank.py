@@ -48,15 +48,15 @@ async def test_hybrid_retriever_metadata_prefilter_and_abstention() -> None:
         settings=settings,
     )
 
-    # Metadata pre-filter restricts results strictly to payments-api docs
+    # Metadata pre-filter restricts results strictly to leave policy docs
     out = await retriever.retrieve(
-        "How do we fix pgpool saturation and high p99 latency?",
-        metadata_filters={"service": "payments-api"},
+        "When is a doctor medical certificate required for sick leave?",
+        metadata_filters={"category": "leave"},
     )
     assert out.confident is True
     assert len(out.chunks) >= 1
-    assert all(c.metadata.get("service") == "payments-api" for c in out.chunks)
-    assert any(c.source == "incident-runbook.md" and c.page == 1 for c in out.chunks)
+    assert all(c.metadata.get("category") == "leave" for c in out.chunks)
+    assert any(c.source == "leave-and-wfh-policy.md" and c.page == 1 for c in out.chunks)
 
     # Completely out-of-domain query triggers low-confidence gate
     out_ood = await retriever.retrieve("What is the cafeteria vegan pizza recipe?")
@@ -105,7 +105,7 @@ async def test_openai_reranker_safeguards_against_all_zero_moe_blip() -> None:
         source="architecture-guide..pdf",
         page=1,
         section="Summary",
-        content="Applied AI Engineer Python LLM Systems pgpool runbook",
+        content="Applied AI Engineer Python LLM Systems annual leave handbook",
         rrf_score=0.031,
         vector_score=0.22,
     )

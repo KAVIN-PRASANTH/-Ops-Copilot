@@ -28,7 +28,7 @@ async def verify_mutating_tool_state(
 ) -> StateVerificationResult:
     """Execute independent parameterized read-back SQL assertion after a mutating MCP call."""
     expected_spec = tool_result.expected_post_state or {}
-    entity_type = str(expected_spec.get("entity_type", "incident"))
+    entity_type = str(expected_spec.get("entity_type", "leave_request"))
     entity_id = expected_spec.get("entity_id", "")
     expected_fields: dict = expected_spec.get("expected", {})
 
@@ -43,10 +43,8 @@ async def verify_mutating_tool_state(
             assertion_message=f"Tool execution failed before state verification: {tool_result.error}",
         )
 
-    if entity_type == "incident":
-        actual_row = await ops_repo.get_incident(int(entity_id))
-    elif entity_type == "service":
-        actual_row = await ops_repo.get_service_health(str(entity_id))
+    if entity_type == "leave_request":
+        actual_row = await ops_repo.get_leave_request(int(entity_id))
     else:
         actual_row = None
 

@@ -1,49 +1,32 @@
-"""Repositories for Hybrid RAG documents/chunks and Operational SQL state.
-
-Provides two interchangeable implementations for every repository:
-1. PostgresDocumentRepository / PostgresOpsRepository (production PostgreSQL + pgvector)
-2. InMemoryDocumentRepository / InMemoryOpsRepository (fast deterministic CI / local development mode)
-
-All Postgres queries strictly use parameterized SQL placeholders (%s) to prevent SQL injection.
-"""
+"""Repository implementations supporting both PostgreSQL + pgvector and in-memory mode."""
 
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-import numpy as np
 from pgvector import Vector
 
 from copilot.db.pool import DatabaseManager
 from copilot.schemas.ingestion import DocumentChunk
 
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
 def _matches_metadata(chunk_meta: dict[str, Any], filters: dict[str, Any] | None) -> bool:
-    """Subset match mirroring PostgreSQL JSONB containment (`metadata @> filters`)."""
     if not filters:
         return True
-    for key, expected in filters.items():
-        if key not in chunk_meta:
-            return False
-        actual = chunk_meta[key]
-        if isinstance(expected, dict) and isinstance(actual, dict):
-            if not _matches_metadata(actual, expected):
-                return False
-        elif actual != expected:
-            return False
-    return True
-
-
-def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    a = np.asarray(vec_a, dtype=np.float32)
-    b = np.asarray(vec_b, dtype=np.float32)
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if denom == 0.0:
-        return 0.0
-    return float(np.dot(a, b) / denom)
+    return all(chunk_meta.get(k) == v for k, v in filters.items())
 
 
 # -----------------------------------------------------------------------------
@@ -90,16 +73,15 @@ class InMemoryDocumentRepository:
         page_count: int,
         chunks: list[DocumentChunk],
     ) -> int:
-        # Remove previous chunks for idempotent re-ingestion of the same source
         stale_ids = [cid for cid, c in self._chunks.items() if c.source == source]
         for cid in stale_ids:
             del self._chunks[cid]
 
         self._documents[source] = {
             "source": source,
-            "doc_type": metadata.get("doc_type", "runbook"),
-            "department": metadata.get("department", "platform"),
-            "service": metadata.get("service", "general"),
+            "doc_type": metadata.get("doc_type", "policy"),
+            "department": metadata.get("department", "hr"),
+            "category": metadata.get("category", "general"),
             "version": metadata.get("version", "1.0"),
             "page_count": page_count,
             "chunk_count": len(chunks),
@@ -118,7 +100,7 @@ class InMemoryDocumentRepository:
         metadata_filters: dict[str, Any] | None = None,
         ef_search: int = 40,
     ) -> list[DocumentChunk]:
-        _ = ef_search  # HNSW tuning parameter applies to pgvector backend
+        _ = ef_search
         scored: list[tuple[float, DocumentChunk]] = []
         for chunk in self._chunks.values():
             if not _matches_metadata(chunk.metadata, metadata_filters):
@@ -168,12 +150,12 @@ class PostgresDocumentRepository:
         async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 """
-                INSERT INTO documents (source, doc_type, department, service, version, page_count, metadata, updated_at)
+                INSERT INTO documents (source, doc_type, department, category, version, page_count, metadata, updated_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, NOW())
                 ON CONFLICT (source) DO UPDATE SET
                     doc_type = EXCLUDED.doc_type,
                     department = EXCLUDED.department,
-                    service = EXCLUDED.service,
+                    category = EXCLUDED.category,
                     version = EXCLUDED.version,
                     page_count = EXCLUDED.page_count,
                     metadata = EXCLUDED.metadata,
@@ -182,9 +164,9 @@ class PostgresDocumentRepository:
                 """,
                 (
                     source,
-                    metadata.get("doc_type", "runbook"),
-                    metadata.get("department", "platform"),
-                    metadata.get("service", "general"),
+                    metadata.get("doc_type", "policy"),
+                    metadata.get("department", "hr"),
+                    metadata.get("category", "general"),
                     metadata.get("version", "1.0"),
                     page_count,
                     meta_json,
@@ -302,7 +284,7 @@ class PostgresDocumentRepository:
             await cur.execute(
                 """
                 SELECT
-                    d.source, d.doc_type, d.department, d.service, d.version,
+                    d.source, d.doc_type, d.department, d.category, d.version,
                     d.page_count, d.metadata, d.updated_at,
                     COUNT(c.chunk_id) AS chunk_count
                 FROM documents d
@@ -322,50 +304,53 @@ class PostgresDocumentRepository:
 
 
 # -----------------------------------------------------------------------------
-# Operational SQL Repositories (used by Streamable HTTP MCP Tools & Verifier)
+# Operational HR SQL Repositories (Employees + Leave Requests + Audit Log)
 # -----------------------------------------------------------------------------
 class OpsRepository(Protocol):
-    async def list_incidents(
+    async def list_employees(
         self,
         *,
-        status: str | None = None,
-        severity: str | None = None,
-        service_name: str | None = None,
+        department: str | None = None,
+        employment_type: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]: ...
 
-    async def get_incident(self, incident_id: int) -> dict[str, Any] | None: ...
+    async def get_employee(
+        self,
+        *,
+        employee_id: int | None = None,
+        employee_name: str | None = None,
+    ) -> dict[str, Any] | None: ...
 
-    async def get_service_health(self, service_name: str) -> dict[str, Any] | None: ...
-
-    async def get_deployment_history(
-        self, service_name: str, *, limit: int = 10
+    async def list_leave_requests(
+        self,
+        *,
+        status: str | None = None,
+        department: str | None = None,
+        leave_type: str | None = None,
+        limit: int = 20,
     ) -> list[dict[str, Any]]: ...
 
-    async def create_incident(
-        self,
-        *,
-        title: str,
-        service_name: str,
-        severity: str,
-        description: str,
-        owner: str = "copilot-agent",
-    ) -> dict[str, Any]: ...
+    async def get_leave_request(self, request_id: int) -> dict[str, Any] | None: ...
 
-    async def update_incident_status(
+    async def create_leave_request(
         self,
         *,
-        incident_id: int,
-        new_status: str,
-        resolution_note: str = "",
+        employee_id: int,
+        leave_type: str,
+        days_requested: int,
+        start_date: str,
+        reason: str,
         actor: str = "copilot-agent",
     ) -> dict[str, Any]: ...
 
-    async def acknowledge_alert(
+    async def update_leave_status(
         self,
         *,
-        incident_id: int,
-        owner: str,
+        request_id: int,
+        new_status: str,
+        reviewed_by: str = "",
+        reviewer_note: str = "",
         actor: str = "copilot-agent",
     ) -> dict[str, Any]: ...
 
@@ -379,247 +364,268 @@ class OpsRepository(Protocol):
 
 
 class InMemoryOpsRepository:
-    """Seeded in-memory operational database mirroring PostgreSQL ops tables."""
+    """Seeded in-memory operational database mirroring PostgreSQL HR & audit tables."""
 
     def __init__(self) -> None:
         now = datetime.now(UTC).isoformat()
-        self.services: dict[str, dict[str, Any]] = {
-            "payments-api": {
-                "service_name": "payments-api",
-                "owner_team": "checkout-sre",
-                "tier": "tier-0",
-                "status": "degraded",
-                "error_budget_pct": 94.20,
-                "active_version": "v2.14.3",
+        self.employees: dict[int, dict[str, Any]] = {
+            1: {
+                "employee_id": 1,
+                "full_name": "Priya Sharma",
+                "email": "priya.sharma@company.com",
+                "department": "finance",
+                "role": "Senior Financial Analyst",
+                "manager_name": "Ananya Nair",
+                "employment_type": "full_time",
+                "annual_leave_balance": 14,
+                "sick_leave_balance": 8,
+                "created_at": now,
                 "updated_at": now,
             },
-            "auth-gateway": {
-                "service_name": "auth-gateway",
-                "owner_team": "identity-platform",
-                "tier": "tier-0",
-                "status": "healthy",
-                "error_budget_pct": 99.95,
-                "active_version": "v4.8.0",
+            2: {
+                "employee_id": 2,
+                "full_name": "Rahul Verma",
+                "email": "rahul.verma@company.com",
+                "department": "engineering",
+                "role": "Backend Engineer",
+                "manager_name": "Vikram Rao",
+                "employment_type": "full_time",
+                "annual_leave_balance": 18,
+                "sick_leave_balance": 6,
+                "created_at": now,
                 "updated_at": now,
             },
-            "search-indexer": {
-                "service_name": "search-indexer",
-                "owner_team": "data-infra",
-                "tier": "tier-1",
-                "status": "healthy",
-                "error_budget_pct": 99.40,
-                "active_version": "v1.22.1",
+            3: {
+                "employee_id": 3,
+                "full_name": "Ananya Nair",
+                "email": "ananya.nair@company.com",
+                "department": "sales",
+                "role": "Sales Operations Manager",
+                "manager_name": "Meera Iyer",
+                "employment_type": "full_time",
+                "annual_leave_balance": 12,
+                "sick_leave_balance": 10,
+                "created_at": now,
                 "updated_at": now,
             },
-            "vector-worker": {
-                "service_name": "vector-worker",
-                "owner_team": "ai-platform",
-                "tier": "tier-1",
-                "status": "degraded",
-                "error_budget_pct": 96.50,
-                "active_version": "v3.2.0",
+            4: {
+                "employee_id": 4,
+                "full_name": "Vikram Rao",
+                "email": "vikram.rao@company.com",
+                "department": "analytics",
+                "role": "Data Intern",
+                "manager_name": "Rahul Verma",
+                "employment_type": "intern",
+                "annual_leave_balance": 0,
+                "sick_leave_balance": 5,
+                "created_at": now,
                 "updated_at": now,
             },
         }
-        self.incidents: dict[int, dict[str, Any]] = {
+        self.leave_requests: dict[int, dict[str, Any]] = {
             101: {
-                "incident_id": 101,
-                "title": "payments-api high p99 checkout latency and pgpool saturation",
-                "service_name": "payments-api",
-                "severity": "P1",
-                "status": "open",
-                "owner": "oncall-sre",
-                "description": "Checkout API p99 exceeded 1800ms after v2.14.3 rollout due to pool exhaustion.",
-                "resolution_note": "",
+                "request_id": 101,
+                "employee_id": 1,
+                "employee_name": "Priya Sharma",
+                "department": "finance",
+                "leave_type": "annual",
+                "days_requested": 3,
+                "start_date": "2026-12-15",
+                "reason": "Family wedding travel out of town.",
+                "status": "pending",
+                "reviewed_by": "",
+                "reviewer_note": "",
                 "created_at": now,
                 "updated_at": now,
             },
             102: {
-                "incident_id": 102,
-                "title": "vector-worker OOMKill spikes during bulk PDF ingestion",
-                "service_name": "vector-worker",
-                "severity": "P2",
-                "status": "acknowledged",
-                "owner": "ai-oncall",
-                "description": "Worker pods restarted 4 times while embedding 500-page manuals.",
-                "resolution_note": "",
+                "request_id": 102,
+                "employee_id": 2,
+                "employee_name": "Rahul Verma",
+                "department": "engineering",
+                "leave_type": "annual",
+                "days_requested": 7,
+                "start_date": "2026-12-22",
+                "reason": "Year-end overseas holiday trip.",
+                "status": "pending",
+                "reviewed_by": "",
+                "reviewer_note": "",
                 "created_at": now,
                 "updated_at": now,
             },
             103: {
-                "incident_id": 103,
-                "title": "auth-gateway TLS certificate rotation check",
-                "service_name": "auth-gateway",
-                "severity": "P3",
-                "status": "resolved",
-                "owner": "identity-oncall",
-                "description": "Automated cert rotation completed with minor warning.",
-                "resolution_note": "Verified TLS 1.3 handshake across all ingress nodes.",
+                "request_id": 103,
+                "employee_id": 3,
+                "employee_name": "Ananya Nair",
+                "department": "sales",
+                "leave_type": "sick",
+                "days_requested": 4,
+                "start_date": "2026-12-10",
+                "reason": "High fever and doctor advised rest.",
+                "status": "pending",
+                "reviewed_by": "",
+                "reviewer_note": "",
+                "created_at": now,
+                "updated_at": now,
+            },
+            104: {
+                "request_id": 104,
+                "employee_id": 4,
+                "employee_name": "Vikram Rao",
+                "department": "analytics",
+                "leave_type": "wfh",
+                "days_requested": 2,
+                "start_date": "2026-12-08",
+                "reason": "University exam preparation days from home.",
+                "status": "approved",
+                "reviewed_by": "rahul-verma",
+                "reviewer_note": "Approved 2 WFH days per intern policy.",
                 "created_at": now,
                 "updated_at": now,
             },
         }
-        self.deployments: list[dict[str, Any]] = [
-            {
-                "deployment_id": 201,
-                "service_name": "payments-api",
-                "version": "v2.14.3",
-                "environment": "production",
-                "status": "succeeded",
-                "deployed_by": "release-bot",
-                "deployed_at": now,
-            },
-            {
-                "deployment_id": 202,
-                "service_name": "payments-api",
-                "version": "v2.14.2",
-                "environment": "production",
-                "status": "succeeded",
-                "deployed_by": "release-bot",
-                "deployed_at": now,
-            },
-            {
-                "deployment_id": 203,
-                "service_name": "vector-worker",
-                "version": "v3.2.0",
-                "environment": "production",
-                "status": "succeeded",
-                "deployed_by": "mlops-ci",
-                "deployed_at": now,
-            },
-            {
-                "deployment_id": 204,
-                "service_name": "auth-gateway",
-                "version": "v4.8.0",
-                "environment": "production",
-                "status": "succeeded",
-                "deployed_by": "sec-ci",
-                "deployed_at": now,
-            },
-        ]
         self.audit_log: list[dict[str, Any]] = []
-        self._next_incident_id = 104
+        self._next_request_id = 105
         self._next_audit_id = 1
 
-    async def list_incidents(
+    async def list_employees(
+        self,
+        *,
+        department: str | None = None,
+        employment_type: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        rows = list(self.employees.values())
+        if department:
+            rows = [r for r in rows if r["department"].lower() == department.lower()]
+        if employment_type:
+            rows = [r for r in rows if r["employment_type"] == employment_type]
+        rows.sort(key=lambda r: r["employee_id"])
+        return deepcopy(rows[:limit])
+
+    async def get_employee(
+        self,
+        *,
+        employee_id: int | None = None,
+        employee_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        if employee_id is not None:
+            emp = self.employees.get(employee_id)
+            return deepcopy(emp) if emp else None
+        if employee_name:
+            needle = employee_name.strip().lower()
+            for emp in self.employees.values():
+                if needle in emp["full_name"].lower():
+                    return deepcopy(emp)
+        return None
+
+    async def list_leave_requests(
         self,
         *,
         status: str | None = None,
-        severity: str | None = None,
-        service_name: str | None = None,
+        department: str | None = None,
+        leave_type: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        rows = list(self.incidents.values())
+        rows = list(self.leave_requests.values())
         if status:
             rows = [r for r in rows if r["status"] == status]
-        if severity:
-            rows = [r for r in rows if r["severity"] == severity]
-        if service_name:
-            rows = [r for r in rows if r["service_name"] == service_name]
-        rows.sort(key=lambda r: r["incident_id"], reverse=True)
+        if department:
+            rows = [r for r in rows if r["department"].lower() == department.lower()]
+        if leave_type:
+            rows = [r for r in rows if r["leave_type"] == leave_type]
+        rows.sort(key=lambda r: r["request_id"], reverse=True)
         return deepcopy(rows[:limit])
 
-    async def get_incident(self, incident_id: int) -> dict[str, Any] | None:
-        inc = self.incidents.get(incident_id)
-        return deepcopy(inc) if inc else None
+    async def get_leave_request(self, request_id: int) -> dict[str, Any] | None:
+        req = self.leave_requests.get(request_id)
+        return deepcopy(req) if req else None
 
-    async def get_service_health(self, service_name: str) -> dict[str, Any] | None:
-        svc = self.services.get(service_name)
-        return deepcopy(svc) if svc else None
-
-    async def get_deployment_history(
-        self, service_name: str, *, limit: int = 10
-    ) -> list[dict[str, Any]]:
-        rows = [d for d in self.deployments if d["service_name"] == service_name]
-        rows.sort(key=lambda d: d["deployment_id"], reverse=True)
-        return deepcopy(rows[:limit])
-
-    async def create_incident(
+    async def create_leave_request(
         self,
         *,
-        title: str,
-        service_name: str,
-        severity: str,
-        description: str,
-        owner: str = "copilot-agent",
+        employee_id: int,
+        leave_type: str,
+        days_requested: int,
+        start_date: str,
+        reason: str,
+        actor: str = "copilot-agent",
     ) -> dict[str, Any]:
-        if service_name not in self.services:
-            raise ValueError(f"Unknown service_name '{service_name}'")
+        emp = self.employees.get(employee_id)
+        if not emp:
+            raise ValueError(f"Employee #{employee_id} not found")
         now = datetime.now(UTC).isoformat()
-        inc_id = self._next_incident_id
-        self._next_incident_id += 1
+        req_id = self._next_request_id
+        self._next_request_id += 1
         record = {
-            "incident_id": inc_id,
-            "title": title,
-            "service_name": service_name,
-            "severity": severity,
-            "status": "open",
-            "owner": owner,
-            "description": description,
-            "resolution_note": "",
+            "request_id": req_id,
+            "employee_id": employee_id,
+            "employee_name": emp["full_name"],
+            "department": emp["department"],
+            "leave_type": leave_type,
+            "days_requested": days_requested,
+            "start_date": start_date,
+            "reason": reason,
+            "status": "pending",
+            "reviewed_by": "",
+            "reviewer_note": "",
             "created_at": now,
             "updated_at": now,
         }
-        self.incidents[inc_id] = record
+        self.leave_requests[req_id] = record
         self._append_audit(
-            tool_name="create_incident",
-            entity_type="incident",
-            entity_id=str(inc_id),
+            tool_name="create_leave_request",
+            entity_type="leave_request",
+            entity_id=str(req_id),
             previous_state={},
             new_state=record,
-            actor=owner,
+            actor=actor,
         )
         return deepcopy(record)
 
-    async def update_incident_status(
+    async def update_leave_status(
         self,
         *,
-        incident_id: int,
+        request_id: int,
         new_status: str,
-        resolution_note: str = "",
+        reviewed_by: str = "",
+        reviewer_note: str = "",
         actor: str = "copilot-agent",
     ) -> dict[str, Any]:
-        inc = self.incidents.get(incident_id)
-        if not inc:
-            raise ValueError(f"Incident {incident_id} not found")
-        prev = deepcopy(inc)
-        inc["status"] = new_status
-        if resolution_note:
-            inc["resolution_note"] = resolution_note
-        inc["updated_at"] = datetime.now(UTC).isoformat()
-        self._append_audit(
-            tool_name="update_incident_status",
-            entity_type="incident",
-            entity_id=str(incident_id),
-            previous_state=prev,
-            new_state=inc,
-            actor=actor,
-        )
-        return deepcopy(inc)
+        req = self.leave_requests.get(request_id)
+        if not req:
+            raise ValueError(f"Leave request #{request_id} not found")
+        prev = deepcopy(req)
+        old_status = req["status"]
+        req["status"] = new_status
+        if reviewed_by:
+            req["reviewed_by"] = reviewed_by
+        if reviewer_note:
+            req["reviewer_note"] = reviewer_note
+        req["updated_at"] = datetime.now(UTC).isoformat()
 
-    async def acknowledge_alert(
-        self,
-        *,
-        incident_id: int,
-        owner: str,
-        actor: str = "copilot-agent",
-    ) -> dict[str, Any]:
-        inc = self.incidents.get(incident_id)
-        if not inc:
-            raise ValueError(f"Incident {incident_id} not found")
-        prev = deepcopy(inc)
-        inc["status"] = "acknowledged"
-        inc["owner"] = owner
-        inc["updated_at"] = datetime.now(UTC).isoformat()
+        if new_status == "approved" and old_status != "approved":
+            emp = self.employees.get(req["employee_id"])
+            if emp:
+                if req["leave_type"] == "annual":
+                    emp["annual_leave_balance"] = max(
+                        0, emp["annual_leave_balance"] - req["days_requested"]
+                    )
+                elif req["leave_type"] == "sick":
+                    emp["sick_leave_balance"] = max(
+                        0, emp["sick_leave_balance"] - req["days_requested"]
+                    )
+                emp["updated_at"] = req["updated_at"]
+
         self._append_audit(
-            tool_name="acknowledge_alert",
-            entity_type="incident",
-            entity_id=str(incident_id),
+            tool_name="update_leave_status",
+            entity_type="leave_request",
+            entity_id=str(request_id),
             previous_state=prev,
-            new_state=inc,
-            actor=actor,
+            new_state=req,
+            actor=reviewed_by or actor,
         )
-        return deepcopy(inc)
+        return deepcopy(req)
 
     async def list_audit_log(
         self,
@@ -661,7 +667,7 @@ class InMemoryOpsRepository:
 
 
 class PostgresOpsRepository:
-    """Parameterized PostgreSQL operational repository with transactional audit logging."""
+    """Parameterized PostgreSQL operational repository for HR employees, leaves & audit logs."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
@@ -670,200 +676,224 @@ class PostgresOpsRepository:
     def _serialize(row: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in row.items():
-            if isinstance(v, datetime):
-                out[k] = v.isoformat()
-            elif hasattr(v, "__float__") and type(v).__name__ == "Decimal":
-                out[k] = float(v)
-            else:
-                out[k] = v
+            out[k] = v.isoformat() if isinstance(v, datetime) else v
         return out
 
-    async def list_incidents(
+    async def list_employees(
         self,
         *,
-        status: str | None = None,
-        severity: str | None = None,
-        service_name: str | None = None,
+        department: str | None = None,
+        employment_type: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         async with self.db.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT incident_id, title, service_name, severity, status, owner,
-                       description, resolution_note, created_at, updated_at
-                FROM incidents
-                WHERE (%s::text IS NULL OR status = %s)
-                  AND (%s::text IS NULL OR severity = %s)
-                  AND (%s::text IS NULL OR service_name = %s)
-                ORDER BY incident_id DESC
+                SELECT employee_id, full_name, email, department, role, manager_name,
+                       employment_type, annual_leave_balance, sick_leave_balance, created_at, updated_at
+                FROM employees
+                WHERE (%s::text IS NULL OR LOWER(department) = LOWER(%s))
+                  AND (%s::text IS NULL OR employment_type = %s)
+                ORDER BY employee_id ASC
                 LIMIT %s
                 """,
-                (status, status, severity, severity, service_name, service_name, limit),
+                (department, department, employment_type, employment_type, limit),
             )
             rows = await cur.fetchall()
         return [self._serialize(r) for r in rows]
 
-    async def get_incident(self, incident_id: int) -> dict[str, Any] | None:
+    async def get_employee(
+        self,
+        *,
+        employee_id: int | None = None,
+        employee_name: str | None = None,
+    ) -> dict[str, Any] | None:
         async with self.db.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT incident_id, title, service_name, severity, status, owner,
-                       description, resolution_note, created_at, updated_at
-                FROM incidents
-                WHERE incident_id = %s
-                """,
-                (incident_id,),
-            )
+            if employee_id is not None:
+                await cur.execute(
+                    """
+                    SELECT employee_id, full_name, email, department, role, manager_name,
+                           employment_type, annual_leave_balance, sick_leave_balance, created_at, updated_at
+                    FROM employees
+                    WHERE employee_id = %s
+                    """,
+                    (employee_id,),
+                )
+            elif employee_name:
+                await cur.execute(
+                    """
+                    SELECT employee_id, full_name, email, department, role, manager_name,
+                           employment_type, annual_leave_balance, sick_leave_balance, created_at, updated_at
+                    FROM employees
+                    WHERE full_name ILIKE %s
+                    ORDER BY employee_id ASC
+                    LIMIT 1
+                    """,
+                    (f"%{employee_name.strip()}%",),
+                )
+            else:
+                return None
             row = await cur.fetchone()
         return self._serialize(row) if row else None
 
-    async def get_service_health(self, service_name: str) -> dict[str, Any] | None:
-        async with self.db.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT service_name, owner_team, tier, status, error_budget_pct,
-                       active_version, updated_at
-                FROM services
-                WHERE service_name = %s
-                """,
-                (service_name,),
-            )
-            row = await cur.fetchone()
-        return self._serialize(row) if row else None
-
-    async def get_deployment_history(
-        self, service_name: str, *, limit: int = 10
+    async def list_leave_requests(
+        self,
+        *,
+        status: str | None = None,
+        department: str | None = None,
+        leave_type: str | None = None,
+        limit: int = 20,
     ) -> list[dict[str, Any]]:
         async with self.db.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT deployment_id, service_name, version, environment,
-                       status, deployed_by, deployed_at
-                FROM deployments
-                WHERE service_name = %s
-                ORDER BY deployment_id DESC
+                SELECT request_id, employee_id, employee_name, department, leave_type,
+                       days_requested, start_date, reason, status, reviewed_by, reviewer_note,
+                       created_at, updated_at
+                FROM leave_requests
+                WHERE (%s::text IS NULL OR status = %s)
+                  AND (%s::text IS NULL OR LOWER(department) = LOWER(%s))
+                  AND (%s::text IS NULL OR leave_type = %s)
+                ORDER BY request_id DESC
                 LIMIT %s
                 """,
-                (service_name, limit),
+                (status, status, department, department, leave_type, leave_type, limit),
             )
             rows = await cur.fetchall()
         return [self._serialize(r) for r in rows]
 
-    async def create_incident(
+    async def get_leave_request(self, request_id: int) -> dict[str, Any] | None:
+        async with self.db.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT request_id, employee_id, employee_name, department, leave_type,
+                       days_requested, start_date, reason, status, reviewed_by, reviewer_note,
+                       created_at, updated_at
+                FROM leave_requests
+                WHERE request_id = %s
+                """,
+                (request_id,),
+            )
+            row = await cur.fetchone()
+        return self._serialize(row) if row else None
+
+    async def create_leave_request(
         self,
         *,
-        title: str,
-        service_name: str,
-        severity: str,
-        description: str,
-        owner: str = "copilot-agent",
+        employee_id: int,
+        leave_type: str,
+        days_requested: int,
+        start_date: str,
+        reason: str,
+        actor: str = "copilot-agent",
     ) -> dict[str, Any]:
         async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
-                "SELECT service_name FROM services WHERE service_name = %s",
-                (service_name,),
+                "SELECT employee_id, full_name, department FROM employees WHERE employee_id = %s",
+                (employee_id,),
             )
-            if not await cur.fetchone():
-                raise ValueError(f"Unknown service_name '{service_name}'")
+            emp = await cur.fetchone()
+            if not emp:
+                raise ValueError(f"Employee #{employee_id} not found")
             await cur.execute(
                 """
-                INSERT INTO incidents (title, service_name, severity, status, owner, description)
-                VALUES (%s, %s, %s, 'open', %s, %s)
-                RETURNING incident_id, title, service_name, severity, status, owner,
-                          description, resolution_note, created_at, updated_at
+                INSERT INTO leave_requests (
+                    employee_id, employee_name, department, leave_type,
+                    days_requested, start_date, reason, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                RETURNING request_id, employee_id, employee_name, department, leave_type,
+                          days_requested, start_date, reason, status, reviewed_by, reviewer_note,
+                          created_at, updated_at
                 """,
-                (title, service_name, severity, owner, description),
+                (
+                    employee_id,
+                    emp["full_name"],
+                    emp["department"],
+                    leave_type,
+                    days_requested,
+                    start_date,
+                    reason,
+                ),
             )
             created = self._serialize(await cur.fetchone())
             await cur.execute(
                 """
                 INSERT INTO ops_audit_log (tool_name, entity_type, entity_id, previous_state, new_state, actor)
-                VALUES ('create_incident', 'incident', %s, '{}'::jsonb, %s::jsonb, %s)
+                VALUES ('create_leave_request', 'leave_request', %s, '{}'::jsonb, %s::jsonb, %s)
                 """,
-                (str(created["incident_id"]), json.dumps(created), owner),
+                (str(created["request_id"]), json.dumps(created), actor),
             )
         return created
 
-    async def update_incident_status(
+    async def update_leave_status(
         self,
         *,
-        incident_id: int,
+        request_id: int,
         new_status: str,
-        resolution_note: str = "",
+        reviewed_by: str = "",
+        reviewer_note: str = "",
         actor: str = "copilot-agent",
     ) -> dict[str, Any]:
         async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT incident_id, title, service_name, severity, status, owner,
-                       description, resolution_note, created_at, updated_at
-                FROM incidents WHERE incident_id = %s FOR UPDATE
+                SELECT request_id, employee_id, employee_name, department, leave_type,
+                       days_requested, start_date, reason, status, reviewed_by, reviewer_note,
+                       created_at, updated_at
+                FROM leave_requests WHERE request_id = %s FOR UPDATE
                 """,
-                (incident_id,),
+                (request_id,),
             )
             prev_row = await cur.fetchone()
             if not prev_row:
-                raise ValueError(f"Incident {incident_id} not found")
+                raise ValueError(f"Leave request #{request_id} not found")
             prev = self._serialize(prev_row)
-            await cur.execute(
-                """
-                UPDATE incidents
-                SET status = %s,
-                    resolution_note = CASE WHEN %s <> '' THEN %s ELSE resolution_note END,
-                    updated_at = NOW()
-                WHERE incident_id = %s
-                RETURNING incident_id, title, service_name, severity, status, owner,
-                          description, resolution_note, created_at, updated_at
-                """,
-                (new_status, resolution_note, resolution_note, incident_id),
-            )
-            updated = self._serialize(await cur.fetchone())
-            await cur.execute(
-                """
-                INSERT INTO ops_audit_log (tool_name, entity_type, entity_id, previous_state, new_state, actor)
-                VALUES ('update_incident_status', 'incident', %s, %s::jsonb, %s::jsonb, %s)
-                """,
-                (str(incident_id), json.dumps(prev), json.dumps(updated), actor),
-            )
-        return updated
 
-    async def acknowledge_alert(
-        self,
-        *,
-        incident_id: int,
-        owner: str,
-        actor: str = "copilot-agent",
-    ) -> dict[str, Any]:
-        async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT incident_id, title, service_name, severity, status, owner,
-                       description, resolution_note, created_at, updated_at
-                FROM incidents WHERE incident_id = %s FOR UPDATE
+                UPDATE leave_requests
+                SET status = %s,
+                    reviewed_by = CASE WHEN %s <> '' THEN %s ELSE reviewed_by END,
+                    reviewer_note = CASE WHEN %s <> '' THEN %s ELSE reviewer_note END,
+                    updated_at = NOW()
+                WHERE request_id = %s
+                RETURNING request_id, employee_id, employee_name, department, leave_type,
+                          days_requested, start_date, reason, status, reviewed_by, reviewer_note,
+                          created_at, updated_at
                 """,
-                (incident_id,),
-            )
-            prev_row = await cur.fetchone()
-            if not prev_row:
-                raise ValueError(f"Incident {incident_id} not found")
-            prev = self._serialize(prev_row)
-            await cur.execute(
-                """
-                UPDATE incidents
-                SET status = 'acknowledged', owner = %s, updated_at = NOW()
-                WHERE incident_id = %s
-                RETURNING incident_id, title, service_name, severity, status, owner,
-                          description, resolution_note, created_at, updated_at
-                """,
-                (owner, incident_id),
+                (new_status, reviewed_by, reviewed_by, reviewer_note, reviewer_note, request_id),
             )
             updated = self._serialize(await cur.fetchone())
+
+            if new_status == "approved" and prev["status"] != "approved":
+                if prev["leave_type"] == "annual":
+                    await cur.execute(
+                        """
+                        UPDATE employees
+                        SET annual_leave_balance = GREATEST(annual_leave_balance - %s, 0),
+                            updated_at = NOW()
+                        WHERE employee_id = %s
+                        """,
+                        (prev["days_requested"], prev["employee_id"]),
+                    )
+                elif prev["leave_type"] == "sick":
+                    await cur.execute(
+                        """
+                        UPDATE employees
+                        SET sick_leave_balance = GREATEST(sick_leave_balance - %s, 0),
+                            updated_at = NOW()
+                        WHERE employee_id = %s
+                        """,
+                        (prev["days_requested"], prev["employee_id"]),
+                    )
+
             await cur.execute(
                 """
                 INSERT INTO ops_audit_log (tool_name, entity_type, entity_id, previous_state, new_state, actor)
-                VALUES ('acknowledge_alert', 'incident', %s, %s::jsonb, %s::jsonb, %s)
+                VALUES ('update_leave_status', 'leave_request', %s, %s::jsonb, %s::jsonb, %s)
                 """,
-                (str(incident_id), json.dumps(prev), json.dumps(updated), actor),
+                (str(request_id), json.dumps(prev), json.dumps(updated), reviewed_by or actor),
             )
         return updated
 
@@ -937,8 +967,7 @@ class InMemorySessionRepository:
         )
 
     async def clear_session(self, session_id: str) -> int:
-        removed = len(self._sessions.pop(session_id, []))
-        return removed
+        return len(self._sessions.pop(session_id, []))
 
     async def list_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]:
         summaries: list[dict[str, Any]] = []

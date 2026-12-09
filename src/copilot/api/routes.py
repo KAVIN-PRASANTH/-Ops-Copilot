@@ -83,24 +83,45 @@ def create_api_router() -> APIRouter:
         docs = await c.doc_repo.list_documents()
         return {"count": len(docs), "documents": docs}
 
-    @router.get("/api/v1/ops/incidents")
-    async def list_ops_incidents(
+    @router.get("/api/v1/ops/employees")
+    async def list_ops_employees(
         request: Request,
-        status: str | None = None,
-        service_name: str | None = None,
+        department: str | None = None,
+        employment_type: str | None = None,
     ) -> dict[str, Any]:
         c = _get_container(request)
-        rows = await c.ops_repo.list_incidents(status=status, service_name=service_name)
-        return {"count": len(rows), "incidents": rows}
+        rows = await c.ops_repo.list_employees(
+            department=department,
+            employment_type=employment_type,
+        )
+        return {"count": len(rows), "employees": rows}
 
-    @router.get("/api/v1/ops/services/{service_name}")
-    async def get_ops_service(service_name: str, request: Request) -> dict[str, Any]:
+    @router.get("/api/v1/ops/leaves")
+    async def list_ops_leaves(
+        request: Request,
+        status: str | None = None,
+        department: str | None = None,
+        leave_type: str | None = None,
+    ) -> dict[str, Any]:
         c = _get_container(request)
-        svc = await c.ops_repo.get_service_health(service_name)
-        if not svc:
-            raise HTTPException(status_code=404, detail=f"Service '{service_name}' not found")
-        deployments = await c.ops_repo.get_deployment_history(service_name)
-        return {"service": svc, "recent_deployments": deployments}
+        rows = await c.ops_repo.list_leave_requests(
+            status=status,
+            department=department,
+            leave_type=leave_type,
+        )
+        return {"count": len(rows), "leave_requests": rows}
+
+    @router.get("/api/v1/ops/leaves/{request_id}")
+    async def get_ops_leave(request_id: int, request: Request) -> dict[str, Any]:
+        c = _get_container(request)
+        leave_req = await c.ops_repo.get_leave_request(request_id)
+        if not leave_req:
+            raise HTTPException(status_code=404, detail=f"Leave request #{request_id} not found")
+        audit_entries = await c.ops_repo.list_audit_log(
+            entity_type="leave_request",
+            entity_id=str(request_id),
+        )
+        return {"leave_request": leave_req, "audit_entries": audit_entries}
 
     @router.get("/api/v1/ops/audit-log")
     async def get_ops_audit_log(request: Request, limit: int = 20) -> dict[str, Any]:

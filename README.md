@@ -19,7 +19,7 @@ enterprise-ops-copilot/
 │   ├── dataset.json                # Golden eval cases (RAG, abstention, MCP read/write, hybrid)
 │   └── runner.py                   # Recall@K, MRR, Faithfulness Judge, Tool-Call Accuracy harness
 ├── scripts/
-│   ├── generate_sample_pdf.py      # Builds 3-page sample PDF (k8s-architecture-guide.pdf)
+│   ├── generate_sample_pdf.py      # Builds 4-page HR PDF (hr-benefits-and-onboarding.pdf)
 │   ├── run_evals.py                # CLI regression eval runner
 │   └── seed_db.py                  # Standalone Postgres schema init + document ingestion script
 ├── src/copilot/
@@ -109,19 +109,21 @@ LLM_PROVIDER=ollama
 | `/api/v1/chat` | `POST` | Synchronous grounded response + citations + telemetry |
 | `/api/v1/chat/stream` | `POST` | Server-Sent Events (`step`, `retrieval`, `tool_call`, `verification`, `token`, `citations`, `telemetry`, `done`) |
 | `/api/v1/telemetry` | `GET` | Aggregate latency (`p95_latency_ms`), `cache_hit_rate`, token & USD cost summary |
-| `/api/v1/ops/incidents` | `GET` | Inspect live operational incidents in SQL |
+| `/api/v1/ops/employees` | `GET` | Inspect live employee directory & leave balances in SQL (`department`, `employment_type` filters) |
+| `/api/v1/ops/leaves` | `GET` | Inspect live employee leave requests in SQL (`status`, `department`, `leave_type` filters) |
+| `/api/v1/ops/leaves/{request_id}` | `GET` | Fetch single leave request + its SQL audit history |
 | `/mcp` | `POST` | Custom Streamable HTTP MCP server (`initialize`, `tools/list`, `tools/call` over JSON or SSE) |
 
 ### Example `curl` Commands
 
 ```bash
 # Stream Hybrid RAG + SSE steps & tokens
-curl -N -X POST http://localhost:8000/api/v1/chat/stream \
+curl -N -X POST http://localhost:8001/api/v1/chat/stream \
   -H "Content-Type: application/json" \
-  -d '{"query":"How do we remediate payments-api pgpool saturation?","metadata_filters":{"service":"payments-api"}}'
+  -d '{"query":"When is a doctor medical certificate required for sick leave?","metadata_filters":{"category":"leave"}}'
 
 # Call custom Streamable HTTP MCP server directly
-curl -X POST http://localhost:8000/mcp \
+curl -X POST http://localhost:8001/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json" \
   -d '{"jsonrpc":"2.0","id":"1","method":"tools/list","params":{}}'

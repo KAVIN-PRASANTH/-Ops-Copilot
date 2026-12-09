@@ -10,9 +10,9 @@ class DocumentMetadata(BaseModel):
     """Structured metadata used for pre-filtering before vector/BM25 fusion."""
 
     source: str = Field(..., description="Document filename or logical identifier")
-    doc_type: str = Field(default="runbook", description="runbook | sop | policy | architecture")
-    department: str = Field(default="platform", description="Owning engineering team")
-    service: str = Field(default="general", description="Target service or subsystem")
+    doc_type: str = Field(default="policy", description="policy | handbook | guide")
+    department: str = Field(default="hr", description="Owning team")
+    category: str = Field(default="general", description="leave | benefits | hr | general")
     version: str = Field(default="1.0")
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -61,4 +61,3 @@ class IngestionResult(BaseModel):
     duration_ms: float
     ingested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     details: list[IngestionFileResult] = Field(default_factory=list)
-

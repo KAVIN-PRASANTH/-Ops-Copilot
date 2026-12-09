@@ -42,7 +42,7 @@ async def test_nvidia_embeddings_pass_asymmetric_input_type() -> None:
     create_mock = AsyncMock(return_value=mock_resp)
     provider.client.embeddings.create = create_mock  # type: ignore[method-assign]
 
-    vecs, tokens = await provider.embed_texts(["pgpool runbook"], input_type="passage")
+    vecs, tokens = await provider.embed_texts(["annual leave policy"], input_type="passage")
     assert len(vecs) == 1 and len(vecs[0]) == 1024
     assert tokens == 12
     call_kwargs = create_mock.call_args.kwargs

@@ -2,7 +2,8 @@
 -- Enterprise Knowledge & Ops Copilot — PostgreSQL + pgvector Schema
 -- Supports:
 --   1. Hybrid RAG storage (documents + doc_chunks with HNSW vector index + GIN metadata)
---   2. Operational SQL tables (services, incidents, deployments, ops_audit_log)
+--   2. HR & Ops SQL tables (employees, leave_requests, ops_audit_log) for MCP tools
+--   3. Multi-turn session memory (chat_messages)
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -13,9 +14,9 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS documents (
     id SERIAL PRIMARY KEY,
     source TEXT NOT NULL UNIQUE,
-    doc_type TEXT NOT NULL DEFAULT 'runbook',
-    department TEXT NOT NULL DEFAULT 'platform',
-    service TEXT NOT NULL DEFAULT 'general',
+    doc_type TEXT NOT NULL DEFAULT 'policy',
+    department TEXT NOT NULL DEFAULT 'hr',
+    category TEXT NOT NULL DEFAULT 'general',
     version TEXT NOT NULL DEFAULT '1.0',
     page_count INTEGER NOT NULL DEFAULT 1,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -51,39 +52,36 @@ CREATE INDEX IF NOT EXISTS idx_doc_chunks_source_page
     ON doc_chunks (source, page);
 
 -- -----------------------------------------------------------------------------
--- 2. Operational SQL Tables (Streamable HTTP MCP Server Tools)
+-- 2. Operational HR SQL Tables (Streamable HTTP MCP Server Tools)
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS services (
-    service_name TEXT PRIMARY KEY,
-    owner_team TEXT NOT NULL,
-    tier TEXT NOT NULL CHECK (tier IN ('tier-0', 'tier-1', 'tier-2')),
-    status TEXT NOT NULL CHECK (status IN ('healthy', 'degraded', 'outage')),
-    error_budget_pct NUMERIC(5,2) NOT NULL DEFAULT 99.90,
-    active_version TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS incidents (
-    incident_id SERIAL PRIMARY KEY,
-    title TEXT NOT NULL,
-    service_name TEXT NOT NULL REFERENCES services(service_name),
-    severity TEXT NOT NULL CHECK (severity IN ('P0', 'P1', 'P2', 'P3')),
-    status TEXT NOT NULL CHECK (status IN ('open', 'acknowledged', 'mitigating', 'resolved')),
-    owner TEXT NOT NULL DEFAULT 'unassigned',
-    description TEXT NOT NULL DEFAULT '',
-    resolution_note TEXT NOT NULL DEFAULT '',
+CREATE TABLE IF NOT EXISTS employees (
+    employee_id SERIAL PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    department TEXT NOT NULL,
+    role TEXT NOT NULL,
+    manager_name TEXT NOT NULL,
+    employment_type TEXT NOT NULL CHECK (employment_type IN ('full_time', 'intern', 'contractor')),
+    annual_leave_balance INTEGER NOT NULL DEFAULT 20 CHECK (annual_leave_balance >= 0),
+    sick_leave_balance INTEGER NOT NULL DEFAULT 10 CHECK (sick_leave_balance >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS deployments (
-    deployment_id SERIAL PRIMARY KEY,
-    service_name TEXT NOT NULL REFERENCES services(service_name),
-    version TEXT NOT NULL,
-    environment TEXT NOT NULL CHECK (environment IN ('staging', 'canary', 'production')),
-    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'rolled_back', 'in_progress')),
-    deployed_by TEXT NOT NULL,
-    deployed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE IF NOT EXISTS leave_requests (
+    request_id SERIAL PRIMARY KEY,
+    employee_id INTEGER NOT NULL REFERENCES employees(employee_id) ON DELETE CASCADE,
+    employee_name TEXT NOT NULL,
+    department TEXT NOT NULL,
+    leave_type TEXT NOT NULL CHECK (leave_type IN ('annual', 'sick', 'wfh', 'parental')),
+    days_requested INTEGER NOT NULL CHECK (days_requested >= 1 AND days_requested <= 90),
+    start_date TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reviewer_note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS ops_audit_log (
@@ -97,6 +95,9 @@ CREATE TABLE IF NOT EXISTS ops_audit_log (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- -----------------------------------------------------------------------------
+-- 3. Multi-Turn Session Memory
+-- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS chat_messages (
     message_id SERIAL PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -110,32 +111,30 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
     ON chat_messages (session_id, message_id DESC);
 
 -- -----------------------------------------------------------------------------
--- 3. Idempotent Initial Operational Seed Data
+-- 4. Idempotent Starter Employee & Leave Seed Data
 -- -----------------------------------------------------------------------------
-INSERT INTO services (service_name, owner_team, tier, status, error_budget_pct, active_version)
+INSERT INTO employees (
+    employee_id, full_name, email, department, role, manager_name,
+    employment_type, annual_leave_balance, sick_leave_balance
+)
 VALUES
-    ('payments-api', 'checkout-sre', 'tier-0', 'degraded', 94.20, 'v2.14.3'),
-    ('auth-gateway', 'identity-platform', 'tier-0', 'healthy', 99.95, 'v4.8.0'),
-    ('search-indexer', 'data-infra', 'tier-1', 'healthy', 99.40, 'v1.22.1'),
-    ('vector-worker', 'ai-platform', 'tier-1', 'degraded', 96.50, 'v3.2.0')
-ON CONFLICT (service_name) DO NOTHING;
+    (1, 'Priya Sharma', 'priya.sharma@company.com', 'finance', 'Senior Financial Analyst', 'Ananya Nair', 'full_time', 14, 8),
+    (2, 'Rahul Verma', 'rahul.verma@company.com', 'engineering', 'Backend Engineer', 'Vikram Rao', 'full_time', 18, 6),
+    (3, 'Ananya Nair', 'ananya.nair@company.com', 'sales', 'Sales Operations Manager', 'Meera Iyer', 'full_time', 12, 10),
+    (4, 'Vikram Rao', 'vikram.rao@company.com', 'analytics', 'Data Intern', 'Rahul Verma', 'intern', 0, 5)
+ON CONFLICT (employee_id) DO NOTHING;
 
-INSERT INTO incidents (incident_id, title, service_name, severity, status, owner, description, resolution_note)
+SELECT setval('employees_employee_id_seq', COALESCE((SELECT MAX(employee_id) FROM employees), 4));
+
+INSERT INTO leave_requests (
+    request_id, employee_id, employee_name, department, leave_type,
+    days_requested, start_date, reason, status, reviewed_by, reviewer_note
+)
 VALUES
-    (101, 'payments-api high p99 checkout latency and pgpool saturation', 'payments-api', 'P1', 'open', 'oncall-sre', 'Checkout API p99 exceeded 1800ms after v2.14.3 rollout due to pool exhaustion.', ''),
-    (102, 'vector-worker OOMKill spikes during bulk PDF ingestion', 'vector-worker', 'P2', 'acknowledged', 'ai-oncall', 'Worker pods restarted 4 times while embedding 500-page manuals.', ''),
-    (103, 'auth-gateway TLS certificate rotation check', 'auth-gateway', 'P3', 'resolved', 'identity-oncall', 'Automated cert rotation completed with minor warning.', 'Verified TLS 1.3 handshake across all ingress nodes.')
-ON CONFLICT (incident_id) DO NOTHING;
+    (101, 1, 'Priya Sharma', 'finance', 'annual', 3, '2026-12-15', 'Family wedding travel out of town.', 'pending', '', ''),
+    (102, 2, 'Rahul Verma', 'engineering', 'annual', 7, '2026-12-22', 'Year-end overseas holiday trip.', 'pending', '', ''),
+    (103, 3, 'Ananya Nair', 'sales', 'sick', 4, '2026-12-10', 'High fever and doctor advised rest.', 'pending', '', ''),
+    (104, 4, 'Vikram Rao', 'analytics', 'wfh', 2, '2026-12-08', 'University exam preparation days from home.', 'approved', 'rahul-verma', 'Approved 2 WFH days per intern policy.')
+ON CONFLICT (request_id) DO NOTHING;
 
-SELECT setval('incidents_incident_id_seq', COALESCE((SELECT MAX(incident_id) FROM incidents), 103));
-
-INSERT INTO deployments (deployment_id, service_name, version, environment, status, deployed_by)
-VALUES
-    (201, 'payments-api', 'v2.14.3', 'production', 'succeeded', 'release-bot'),
-    (202, 'payments-api', 'v2.14.2', 'production', 'succeeded', 'release-bot'),
-    (203, 'vector-worker', 'v3.2.0', 'production', 'succeeded', 'mlops-ci'),
-    (204, 'auth-gateway', 'v4.8.0', 'production', 'succeeded', 'sec-ci')
-ON CONFLICT (deployment_id) DO NOTHING;
-
-SELECT setval('deployments_deployment_id_seq', COALESCE((SELECT MAX(deployment_id) FROM deployments), 204));
-
+SELECT setval('leave_requests_request_id_seq', COALESCE((SELECT MAX(request_id) FROM leave_requests), 104));

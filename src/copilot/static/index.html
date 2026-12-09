@@ -110,7 +110,7 @@
 
         <textarea id="queryInput" rows="2" placeholder="Ask a question or follow up (Enter to send, Shift+Enter for new line)..."></textarea>
         <div class="row">
-          <input id="filterService" placeholder="Optional metadata filter service (e.g. payments-api)" style="flex:1" />
+          <input id="filterCategory" placeholder="Optional category filter (e.g. leave, benefits)" style="flex:1" />
           <button id="sendBtn" onclick="sendStream()">Send</button>
         </div>
 
@@ -129,9 +129,9 @@
         <div id="telemetryBox" class="log-list">No query run yet.</div>
       </div>
       <div class="card">
-        <h2>Live Operational Incidents (SQL)</h2>
-        <button class="secondary" onclick="refreshOps()" style="margin-bottom:0.6rem;">Refresh Ops State</button>
-        <div id="incidentsBox" class="log-list">Loading...</div>
+        <h2>Live Employees &amp; Leave Requests (SQL)</h2>
+        <button class="secondary" onclick="refreshOps()" style="margin-bottom:0.6rem;">Refresh HR State</button>
+        <div id="hrOpsBox" class="log-list">Loading...</div>
       </div>
     </aside>
   </main>
@@ -197,18 +197,26 @@
     }
 
     async function refreshOps() {
-      const r = await fetch('/api/v1/ops/incidents');
-      const d = await r.json();
-      const box = document.getElementById('incidentsBox');
-      box.innerHTML = d.incidents.map(inc =>
-        `<div>#${inc.incident_id} [${inc.severity}] <b>${inc.service_name}</b> -> <span class="pill-warn">${inc.status}</span> (${inc.owner})</div>`
+      const [leavesResp, empResp] = await Promise.all([
+        fetch('/api/v1/ops/leaves'),
+        fetch('/api/v1/ops/employees')
+      ]);
+      const leavesData = await leavesResp.json();
+      const empData = await empResp.json();
+      const box = document.getElementById('hrOpsBox');
+      const reqHtml = leavesData.leave_requests.map(r =>
+        `<div>#${r.request_id} [${r.leave_type}, ${r.days_requested}d] <b>${r.employee_name}</b> -> <span class="pill-warn">${r.status}</span>${r.reviewed_by ? ' (' + r.reviewed_by + ')' : ''}</div>`
       ).join('');
+      const empHtml = empData.employees.map(e =>
+        `<div>Emp #${e.employee_id}: <b>${e.full_name}</b> (${e.department}) — Annual: ${e.annual_leave_balance}d, Sick: ${e.sick_leave_balance}d</div>`
+      ).join('');
+      box.innerHTML = `<div class="pill-ok" style="margin-bottom:0.35rem;"><b>Leave Requests</b></div>${reqHtml}<div class="pill-ok" style="margin:0.55rem 0 0.35rem;"><b>Employees</b></div>${empHtml}`;
     }
 
     async function sendStream() {
       const inputEl = document.getElementById('queryInput');
       const query = inputEl.value.trim();
-      const svc = document.getElementById('filterService').value.trim();
+      const cat = document.getElementById('filterCategory').value.trim();
       if (!query) return;
 
       const session_id = getOrCreateSessionId();
@@ -227,7 +235,7 @@
       const assistantBody = appendMessageBubble('assistant', '');
 
       try {
-        const metadata_filters = svc ? { service: svc } : {};
+        const metadata_filters = cat ? { category: cat } : {};
         const resp = await fetch('/api/v1/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

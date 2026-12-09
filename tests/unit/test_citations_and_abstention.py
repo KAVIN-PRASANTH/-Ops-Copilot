@@ -8,11 +8,11 @@ from copilot.schemas.ingestion import DocumentChunk
 def _sample_chunks() -> list[DocumentChunk]:
     return [
         DocumentChunk(
-            chunk_id="incident-runbook.md::p1::c0",
-            source="incident-runbook.md",
+            chunk_id="leave-and-wfh-policy.md::p1::c0",
+            source="leave-and-wfh-policy.md",
             page=1,
-            section="Pgpool Saturation",
-            content="Drain idle-in-transaction sessions older than 30 seconds.",
+            section="Annual Leave & Sick Leave",
+            content="Sick leave longer than 2 consecutive days requires a medical certificate.",
             rerank_score=0.88,
         )
     ]
@@ -20,8 +20,8 @@ def _sample_chunks() -> list[DocumentChunk]:
 
 def test_valid_citations_extracted_and_hallucinated_stripped() -> None:
     answer = (
-        "Drain idle sessions older than 30 seconds [incident-runbook.md:1]. "
-        "Also restart everything [nonexistent.pdf:99]."
+        "Sick leave longer than 2 days requires a medical certificate [leave-and-wfh-policy.md:1]. "
+        "Also everyone gets 100 free days [nonexistent.pdf:99]."
     )
     sanitized, citations, abstained = validate_and_extract_citations(
         answer=answer,
@@ -32,7 +32,7 @@ def test_valid_citations_extracted_and_hallucinated_stripped() -> None:
     )
     assert abstained is False
     assert len(citations) == 1
-    assert citations[0].tag == "[incident-runbook.md:1]"
+    assert citations[0].tag == "[leave-and-wfh-policy.md:1]"
     assert "[nonexistent.pdf:99]" not in sanitized
 
 
@@ -49,7 +49,7 @@ def test_rag_without_valid_citations_or_confidence_abstains() -> None:
     assert citations == []
 
     sanitized2, citations2, abstained2 = validate_and_extract_citations(
-        answer="Claim [incident-runbook.md:1]",
+        answer="Claim [leave-and-wfh-policy.md:1]",
         retrieved_chunks=_sample_chunks(),
         route="rag",
         retrieval_confident=False,

@@ -18,139 +18,200 @@ from copilot.schemas.chat import ABSTENTION_TEXT
 from copilot.schemas.ingestion import DocumentChunk
 from copilot.schemas.mcp import MCPToolCallResult
 
-_KNOWN_SERVICES = ("payments-api", "auth-gateway", "search-indexer", "vector-worker")
-_INCIDENT_ID_RE = re.compile(r"(?:incident\s*#?|#)(\d+)", re.IGNORECASE)
-_SEVERITY_RE = re.compile(r"\b(P[0-3])\b", re.IGNORECASE)
-_OWNER_RE = re.compile(r"(?:owner|assign(?:ed)?\s+to|by)\s+([a-z0-9\-_]+)", re.IGNORECASE)
+_KNOWN_DEPARTMENTS = ("engineering", "finance", "sales", "analytics", "hr")
+_KNOWN_LEAVE_TYPES = ("annual", "sick", "wfh", "parental")
+_EMPLOYEE_NAME_TO_ID = {
+    "priya sharma": ("Priya Sharma", 1),
+    "priya": ("Priya Sharma", 1),
+    "rahul verma": ("Rahul Verma", 2),
+    "rahul": ("Rahul Verma", 2),
+    "ananya nair": ("Ananya Nair", 3),
+    "ananya": ("Ananya Nair", 3),
+    "vikram rao": ("Vikram Rao", 4),
+    "vikram": ("Vikram Rao", 4),
+}
+_REQUEST_ID_RE = re.compile(r"(?:request|leave)\s*#?(\d+)|#(\d+)", re.IGNORECASE)
+_EMP_ID_RE = re.compile(r"employee\s*#?(\d+)", re.IGNORECASE)
+_DAYS_RE = re.compile(r"(\d+)\s*[- ]?day", re.IGNORECASE)
+_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_REVIEWER_RE = re.compile(r"(?:reviewed\s+by|reviewer|approved\s+by)\s+([a-z0-9\-_]+)", re.IGNORECASE)
 
 
-def _extract_service_name(query: str) -> str | None:
+def _extract_department(query: str) -> str | None:
     lower = query.lower()
-    for svc in _KNOWN_SERVICES:
-        if svc in lower:
-            return svc
+    for dept in _KNOWN_DEPARTMENTS:
+        if dept in lower:
+            return dept
     return None
+
+
+def _extract_leave_type(query: str) -> str | None:
+    lower = query.lower()
+    if "wfh" in lower or "work from home" in lower or "remote" in lower:
+        return "wfh"
+    for lt in _KNOWN_LEAVE_TYPES:
+        if lt in lower:
+            return lt
+    return None
+
+
+def _extract_employee(query: str) -> tuple[str | None, int | None]:
+    lower = query.lower()
+    emp_id_match = _EMP_ID_RE.search(query)
+    if emp_id_match:
+        return None, int(emp_id_match.group(1))
+    for key, (canon_name, emp_id) in _EMPLOYEE_NAME_TO_ID.items():
+        if re.search(rf"\b{re.escape(key)}\b", lower):
+            return canon_name, emp_id
+    return None, None
 
 
 def _heuristic_route_and_plan(
     query: str,
 ) -> tuple[Literal["rag", "mcp_ops", "hybrid"], list[dict[str, Any]]]:
-    """Deterministic query router & SQL tool planner (used in mock mode and as structured fallback)."""
+    """Deterministic query router & HR SQL tool planner (used in mock mode and as fallback)."""
     lower = query.lower()
-    svc = _extract_service_name(query)
-    inc_match = _INCIDENT_ID_RE.search(query)
-    inc_id = int(inc_match.group(1)) if inc_match else None
-    sev_match = _SEVERITY_RE.search(query)
-    severity = sev_match.group(1).upper() if sev_match else None
+    department = _extract_department(query)
+    leave_type = _extract_leave_type(query)
+    emp_name, emp_id = _extract_employee(query)
+    req_match = _REQUEST_ID_RE.search(query)
+    request_id = int(req_match.group(1) or req_match.group(2)) if req_match else None
+    is_emp_id_only = bool(_EMP_ID_RE.search(query)) and "request" not in lower and "leave" not in lower
 
     planned_tools: list[dict[str, Any]] = []
 
-    # 1. Detect write/mutating operational tool intents
-    wants_create_incident = any(
-        kw in lower for kw in ("create incident", "create a ", "file incident", "open a p", "open new incident")
-    ) or (
-        "open incident" in lower
-        and "open incidents" not in lower
-        and not any(rkw in lower for rkw in ("list ", "show ", "get ", "check ", "what "))
-    )
-    if wants_create_incident:
-        target_svc = svc or "payments-api"
-        target_sev = severity or "P2"
+    # 1. Detect write/mutating HR operational intents
+    wants_create_leave = any(
+        kw in lower
+        for kw in ("create leave", "create a leave", "submit leave", "apply for leave", "request leave for")
+    ) or ("create" in lower and "leave request" in lower)
+
+    if wants_create_leave:
+        days_match = _DAYS_RE.search(query)
+        date_match = _DATE_RE.search(query)
         planned_tools.append(
             {
-                "name": "create_incident",
+                "name": "create_leave_request",
                 "arguments": {
-                    "title": f"{target_svc} operational alert reported via copilot",
-                    "service_name": target_svc,
-                    "severity": target_sev,
-                    "description": query[:500],
-                    "owner": "copilot-agent",
+                    "employee_id": emp_id or 1,
+                    "leave_type": leave_type or "annual",
+                    "days_requested": int(days_match.group(1)) if days_match else 2,
+                    "start_date": date_match.group(1) if date_match else "2026-12-20",
+                    "reason": query[:300],
                 },
             }
         )
-    elif ("acknowledge" in lower or "ack " in lower) and inc_id is not None:
-        owner_match = _OWNER_RE.search(query)
-        owner = owner_match.group(1) if owner_match else "oncall-sre"
-        planned_tools.append(
-            {
-                "name": "acknowledge_alert",
-                "arguments": {"incident_id": inc_id, "owner": owner},
-            }
-        )
-    elif inc_id is not None and any(
+    elif request_id is not None and not is_emp_id_only and any(
         kw in lower
         for kw in (
-            "update incident",
-            "mark incident",
-            "set incident",
-            "transition incident",
-            "resolve incident",
-            "mitigating",
-            "resolved",
+            "approve",
+            "reject",
+            "deny",
+            "cancel",
+            "update leave",
+            "update request",
+            "set leave",
+            "mark leave",
         )
     ):
-        new_status = "mitigating"
-        if "resolv" in lower:
-            new_status = "resolved"
-        elif "acknowledg" in lower:
-            new_status = "acknowledged"
-        elif "open" in lower and "reopen" in lower:
-            new_status = "open"
+        new_status = "pending"
+        if "approv" in lower:
+            new_status = "approved"
+        elif "reject" in lower or "deny" in lower:
+            new_status = "rejected"
+        elif "cancel" in lower:
+            new_status = "cancelled"
+        rev_match = _REVIEWER_RE.search(query)
+        reviewed_by = rev_match.group(1) if rev_match else ""
         planned_tools.append(
             {
-                "name": "update_incident_status",
+                "name": "update_leave_status",
                 "arguments": {
-                    "incident_id": inc_id,
+                    "request_id": request_id,
                     "new_status": new_status,
-                    "resolution_note": f"Updated via copilot workflow: {query[:160]}",
+                    "reviewed_by": reviewed_by,
+                    "reviewer_note": f"Updated via copilot: {query[:160]}",
                 },
             }
         )
 
     # 2. Detect read operational tool intents
-    if any(kw in lower for kw in ("list incident", "open incident", "active incident", "show incident", "incidents")) and not any(
-        t["name"] in {"create_incident", "update_incident_status", "acknowledge_alert"}
+    has_write = any(
+        t["name"] in {"create_leave_request", "update_leave_status"}
         for t in planned_tools
-    ):
-        args: dict[str, Any] = {"limit": 10}
-        if "open" in lower:
-            args["status"] = "open"
-        elif "acknowledged" in lower:
-            args["status"] = "acknowledged"
-        elif "resolved" in lower:
-            args["status"] = "resolved"
-        if severity:
-            args["severity"] = severity
-        if svc:
-            args["service_name"] = svc
-        planned_tools.append({"name": "list_incidents", "arguments": args})
-
-    if any(kw in lower for kw in ("service health", "health of", "status of", "error budget", "active version")) and svc:
-        planned_tools.append({"name": "get_service_health", "arguments": {"service_name": svc}})
-
-    if any(kw in lower for kw in ("deployment", "deployments", "deployed", "rollout history")) and svc:
-        planned_tools.append(
-            {"name": "get_deployment_history", "arguments": {"service_name": svc, "limit": 5}}
-        )
+    )
+    if not has_write:
+        if request_id is not None and not is_emp_id_only:
+            planned_tools.append(
+                {"name": "get_leave_request", "arguments": {"request_id": request_id}}
+            )
+        elif any(
+            kw in lower
+            for kw in (
+                "list leave",
+                "pending leave",
+                "approved leave",
+                "rejected leave",
+                "show leave request",
+                "leave requests",
+            )
+        ):
+            args: dict[str, Any] = {"limit": 10}
+            for st in ("pending", "approved", "rejected", "cancelled"):
+                if st in lower:
+                    args["status"] = st
+                    break
+            if department:
+                args["department"] = department
+            if leave_type:
+                args["leave_type"] = leave_type
+            planned_tools.append({"name": "list_leave_requests", "arguments": args})
+        elif emp_name is not None or is_emp_id_only:
+            get_args: dict[str, Any] = {}
+            if is_emp_id_only and emp_id is not None:
+                get_args["employee_id"] = emp_id
+            elif emp_name is not None:
+                get_args["employee_name"] = emp_name
+            planned_tools.append({"name": "get_employee", "arguments": get_args})
+        elif any(
+            kw in lower
+            for kw in ("list employee", "list all employee", "show employee", "show all employee", "all employees")
+        ):
+            emp_args: dict[str, Any] = {"limit": 20}
+            if department:
+                emp_args["department"] = department
+            if "intern" in lower:
+                emp_args["employment_type"] = "intern"
+            elif "contractor" in lower:
+                emp_args["employment_type"] = "contractor"
+            elif "full_time" in lower or "full-time" in lower:
+                emp_args["employment_type"] = "full_time"
+            planned_tools.append({"name": "list_employees", "arguments": emp_args})
 
     # 3. Determine whether knowledge base docs are also needed (hybrid vs pure mcp_ops vs pure rag)
     wants_docs = any(
         kw in lower
         for kw in (
-            "runbook",
-            "sop",
+            "handbook",
             "policy",
+            "policies",
+            "rule",
+            "rules",
             "guide",
             "document",
             "docs",
-            "how to",
-            "what should",
-            "trigger",
-            "threshold",
-            "remediat",
-            "prevent",
+            "eligible",
+            "eligibility",
+            "certificate",
+            "approval",
+            "carryover",
+            "carry forward",
+            "carry-forward",
             "according to",
-            "tuning",
+            "reimburse",
+            "reimbursement",
+            "stipend",
+            "probation",
         )
     )
 
@@ -200,7 +261,7 @@ def build_rag_synthesis_messages(
         "STRICT GROUNDING RULES:\n"
         "1. Every factual claim derived from documentation MUST include an inline citation "
         f"in the format [source:page] matching the provided evidence headers (example: {example_tag}).\n"
-        "2. Recognize minor user spelling typos (e.g. 'pgpol' for 'pgpool' or misspelled names/terms) when the retrieved evidence matches.\n"
+        "2. Recognize minor user spelling typos (e.g. 'anual' for 'annual', 'leav' for 'leave', or misspelled employee names) when the retrieved evidence matches.\n"
         "3. Never invent citations, numbers, or database state.\n"
         "4. Only reply with the exact phrase "
         f"'{ABSTENTION_TEXT}' if none of the provided evidence or tool outputs relate to the question.\n"

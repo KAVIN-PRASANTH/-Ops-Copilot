@@ -29,15 +29,15 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     assert health.status_code == 200
     h_data = health.json()
     assert h_data["status"] == "ok"
-    assert h_data["documents_indexed"] >= 4
+    assert h_data["documents_indexed"] >= 2
 
     # First RAG query misses cache and populates Redis
     r1 = await async_client.post(
         "/api/v1/chat",
         json={
             "session_id": "cache-user-1",
-            "query": "How do we mitigate payments-api pgpool saturation?",
-            "metadata_filters": {"service": "payments-api"},
+            "query": "When is a doctor medical certificate required for sick leave?",
+            "metadata_filters": {"category": "leave"},
         },
     )
     assert r1.status_code == 200
@@ -45,15 +45,15 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     assert d1["route"] == "rag"
     assert d1["abstained"] is False
     assert d1["telemetry"]["cache_hit"] == "none"
-    assert any(c["tag"] == "[incident-runbook.md:1]" for c in d1["citations"])
+    assert any(c["tag"] == "[leave-and-wfh-policy.md:1]" for c in d1["citations"])
 
     # Second identical query from a new session hits Redis exact cache
     r2 = await async_client.post(
         "/api/v1/chat",
         json={
             "session_id": "cache-user-2",
-            "query": "How do we mitigate payments-api pgpool saturation?",
-            "metadata_filters": {"service": "payments-api"},
+            "query": "When is a doctor medical certificate required for sick leave?",
+            "metadata_filters": {"category": "leave"},
         },
     )
     assert r2.status_code == 200
@@ -80,7 +80,7 @@ async def test_sse_streaming_hybrid_and_mutating_verification_events(
     resp = await async_client.post(
         "/api/v1/chat/stream",
         json={
-            "query": "Acknowledge incident #101 and assign owner bob-oncall",
+            "query": "Approve leave request #101 reviewed by bob-hr",
             "use_cache": False,
         },
     )
@@ -98,7 +98,7 @@ async def test_sse_streaming_hybrid_and_mutating_verification_events(
 
     ver_payloads = [payload["data"] for name, payload in events if name == "verification"]
     assert ver_payloads[0]["passed"] is True
-    assert ver_payloads[0]["actual_state"]["owner"] == "bob-oncall"
+    assert ver_payloads[0]["actual_state"]["reviewed_by"] == "bob-hr"
 
     # Telemetry summary reflects executed queries
     tel = await async_client.get("/api/v1/telemetry")
@@ -112,23 +112,23 @@ async def test_multi_turn_session_history_and_followup_rewriting(
 ) -> None:
     sid = "sess-multi-test"
 
-    # Turn 1: initial question about payments-api pgpool saturation
+    # Turn 1: initial question about sick leave policy
     t1 = await async_client.post(
         "/api/v1/chat",
         json={
             "session_id": sid,
-            "query": "How do we mitigate payments-api pgpool saturation?",
+            "query": "When is a doctor medical certificate required for sick leave?",
         },
     )
     assert t1.status_code == 200
     assert t1.json()["abstained"] is False
 
-    # Turn 2: pronoun follow-up without repeating "payments-api" or "pgpool"
+    # Turn 2: pronoun follow-up without repeating "sick leave"
     t2_stream = await async_client.post(
         "/api/v1/chat/stream",
         json={
             "session_id": sid,
-            "query": "What should we verify before raising its connections?",
+            "query": "How many days per year do full-time employees accrue for it?",
         },
     )
     assert t2_stream.status_code == 200
@@ -140,10 +140,10 @@ async def test_multi_turn_session_history_and_followup_rewriting(
         for n, p in events
         if n == "step" and p["data"].get("node") == "rewrite_query"
     ]
-    assert "payments-api" in rewrite_details[0].lower()
+    assert "sick leave" in rewrite_details[0].lower()
 
     cits = [p["data"]["citations"] for n, p in events if n == "citations"][0]
-    assert any(c["tag"] == "[incident-runbook.md:1]" for c in cits)
+    assert any(c["tag"] == "[leave-and-wfh-policy.md:1]" for c in cits)
 
     # Session history contains 2 user + 2 assistant messages
     hist = await async_client.get(f"/api/v1/sessions/{sid}/history")

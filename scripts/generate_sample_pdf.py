@@ -1,7 +1,7 @@
-"""Generate a realistic 3-page technical PDF in data/docs/k8s-architecture-guide.pdf.
+"""Generate a realistic 4-page HR Benefits & Onboarding PDF in tests/fixtures/docs/hr-benefits-and-onboarding.pdf.
 
 Uses pure Python (no external PDF-writer dependency) so pypdf parses real multi-page
-PDF objects with accurate page numbers (1, 2, 3) for [source:page] citation testing.
+PDF objects with accurate page numbers (1, 2, 3, 4) for [source:page] citation testing.
 """
 
 from pathlib import Path
@@ -26,7 +26,7 @@ def build_multi_page_pdf(pages: list[list[str]], output_path: Path) -> None:
 
     page_obj_ids: list[int] = []
     for lines in pages:
-        content_ops = ["BT", "/F1 11 Tf", "50 750 Td", "15 TL"]
+        content_ops = ["BT", "/F1 10 Tf", "45 755 Td", "13 TL"]
         for idx, line in enumerate(lines):
             escaped = _escape_pdf_text(line)
             if idx == 0:
@@ -86,40 +86,99 @@ def build_multi_page_pdf(pages: list[list[str]], output_path: Path) -> None:
 def generate_default_pdf() -> Path:
     pages = [
         [
-            "Kubernetes Platform Architecture Guide - Page 1",
-            "Service: vector-worker & payments-api Pod Sizing",
+            "HR Benefits, Onboarding & Workplace Handbook - Page 1",
+            "Section 1: Probation Milestones, Working Hours & Employment Classification",
             "",
-            "1. Pod OOMKill Prevention and Memory Limits:",
-            "- Production vector-worker pods must specify requests.memory=1Gi and limits.memory=2Gi.",
-            "- Set PYTHONMALLOC=malloc and worker concurrency to 2 processes per pod.",
-            "- If a pod exceeds 85% RSS memory during PDF chunking, pause queue consumption",
-            "  and emit a P2 alert so on-call can inspect oversized multi-hundred-page files.",
-            "- Always verify pod restarts via kubectl describe pod before raising limits.",
+            "1. 90-Day Probation & Onboarding Milestones:",
+            "- All new full-time hires complete a 90-day onboarding probation period.",
+            "- Structured check-ins occur at Day 30 (tool & team ramp), Day 60 (independent",
+            "  delivery), and Day 90 (manager sign-off for confirmation).",
+            "- During probation, full-time hires may use accrued sick leave and request WFH,",
+            "  but paid annual leave carryover and 12-week parental leave apply post-probation.",
+            "- New hires must complete compliance training, Okta MFA setup, laptop asset",
+            "  registration, and health insurance dependent enrollment within 14 days of joining.",
+            "",
+            "2. Employment Classification (Full-Time, Interns & Contractors):",
+            "- Full-time employees qualify for annual leave carryover, paid parental leave,",
+            "  medical insurance, annual performance bonus, and the $1,000 learning stipend.",
+            "- Interns and contractors are ineligible for paid annual leave carryover, annual",
+            "  bonus, or parental leave; however, interns accrue 5 sick days and may request",
+            "  up to 2 approved WFH days per week for university classes or academic exams.",
+            "",
+            "3. Core Working Hours & Flexible Arrival Window:",
+            "- Core collaboration hours are 10:00 AM to 4:00 PM local time Monday to Friday.",
+            "- Employees may flex daily shift start between 8:30 AM and 10:30 AM local time.",
         ],
         [
-            "Kubernetes Platform Architecture Guide - Page 2",
-            "Service: Horizontal Pod Autoscaler (HPA) & Connection Budgets",
+            "HR Benefits, Onboarding & Workplace Handbook - Page 2",
+            "Section 2: Learning Stipend, WFH Equipment & Health Insurance",
             "",
-            "2. Autoscaling and PostgreSQL Connection Caps:",
-            "- payments-api HPA targets 65% CPU utilization with minReplicas=4 and maxReplicas=24.",
-            "- Each payments-api pod is allocated max_pool_size=8 in psycopg/pgpool.",
-            "- Never scale payments-api beyond 24 replicas without increasing PostgreSQL",
-            "  max_connections above 300, otherwise pgpool saturation causes checkout p99 spikes.",
-            "- Canary traffic starts at 10% weight for 10 minutes before promotion.",
+            "4. Learning & Certification Stipend ($1,000 / Year):",
+            "- Full-time employees receive an annual Learning & Certification Stipend of $1,000",
+            "  for technical courses, industry conferences, books, or cloud/AI certifications.",
+            "- Single learning purchases above $400 require prior Reporting Manager sign-off.",
+            "- Unused learning stipend expires on December 31 and does not roll over.",
+            "",
+            "5. Home Office & WFH Equipment Reimbursement ($500 One-Time):",
+            "- New full-time hires receive a one-time Home Office & WFH Equipment Reimbursement",
+            "  of up to $500 for an ergonomic chair, external monitor, desk, or headset.",
+            "- Valid itemized receipts must be uploaded within 30 days of purchase.",
+            "- Employees leaving voluntarily within 6 months repay 100% of equipment claims.",
+            "",
+            "6. Comprehensive Medical Insurance & Wellness Program:",
+            "- Company health insurance covers employee, spouse, and up to 2 dependent children",
+            "  from Day 1 with an annual family coverage limit of $15,000 plus dental & vision.",
+            "- Preventive annual health checkups are 100% covered with zero deductible.",
+            "- Monthly wellness allowance of $50 covers gym memberships, yoga, or therapy apps.",
+            "- Employee Assistance Program (EAP) includes 6 free confidential counseling sessions.",
         ],
         [
-            "Kubernetes Platform Architecture Guide - Page 3",
-            "Service: Redis Semantic Cache & Graceful Degradation",
+            "HR Benefits, Onboarding & Workplace Handbook - Page 3",
+            "Section 3: Business Travel, Per Diem & Expense Reimbursement Policy",
             "",
-            "3. Redis Caching and Circuit Breaking:",
-            "- Redis stores exact query keys and 1536-dim embedding vectors with a 3600s TTL.",
-            "- Semantic cache hits require cosine similarity >= 0.95 and non-mutating intent.",
-            "- Write/mutating SQL tool queries MUST bypass Redis semantic cache completely.",
-            "- If Redis fails health checks or times out (>50ms), the API circuit breaker",
-            "  falls back transparently to live LangGraph + pgvector execution without failing requests.",
+            "7. Flights, Hotels & Ground Transport Caps:",
+            "- Domestic flights and international trips under 6 hours book Economy class.",
+            "- International flights of 8 hours or longer may upgrade to Premium Economy or",
+            "  Business class only with advance written VP approval.",
+            "- Hotel accommodation is capped at $200 per night in standard cities and $280 per",
+            "  night in Tier-1 metro hubs (San Francisco, New York, London, Singapore, Bengaluru).",
+            "- Airport rideshare, rail, and mileage at $0.67/mile are reimbursed with receipts.",
+            "",
+            "8. Meal Per Diem & Client Entertainment Rules:",
+            "- Business travel meal per diem is capped at $60/day domestic and $90/day",
+            "  international; alcohol is excluded from daily individual meal claims.",
+            "- Team offsites and client dinners are budgeted up to $40 per attendee per quarter.",
+            "",
+            "9. Expense Submission SLA & Finance Approval Thresholds:",
+            "- Expense reimbursement claims must be submitted within 30 days of purchase with",
+            "  clear itemized tax receipts (credit card summary slips alone are rejected).",
+            "- Standard claims under $500 settle within the next monthly payroll cycle; single",
+            "  expense reports of $500 or more require secondary Finance Director approval.",
+        ],
+        [
+            "HR Benefits, Onboarding & Workplace Handbook - Page 4",
+            "Section 4: Performance Reviews, Referrals & Workplace Ethics",
+            "",
+            "10. Bi-Annual Performance Reviews & Promotion Eligibility:",
+            "- Formal performance calibration runs twice yearly in June (mid-year) and December.",
+            "- Employees must have at least 6 months tenure before the cycle cutoff to qualify",
+            "  for annual merit salary adjustments (effective April 1) or promotion review.",
+            "- Employees on a active Performance Improvement Plan (PIP) are ineligible for bonus.",
+            "",
+            "11. Employee Referral Bonus Program:",
+            "- Full-time employees earn a referral bonus of $1,500 for Engineering, Data, AI,",
+            "  and Product roles, or $750 for Finance, Sales Operations, Support, and HR roles.",
+            "- Referral bonuses are paid 90 days after the new hire completes probation.",
+            "- Hiring managers and HR recruiters are ineligible for referral bonuses on own reqs.",
+            "",
+            "12. Moonlighting, Confidentiality & Grievance Redressal:",
+            "- External paid consulting or advisory work requires prior written HR and Legal",
+            "  disclosure; using company laptops or codebases for external work is prohibited.",
+            "- All workplace harassment or ethics grievances receive a formal HR acknowledgment",
+            "  within 48 hours and are protected under a strict zero-retaliation policy.",
         ],
     ]
-    out = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "docs" / "k8s-architecture-guide.pdf"
+    out = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "docs" / "hr-benefits-and-onboarding.pdf"
     build_multi_page_pdf(pages, out)
     return out
 

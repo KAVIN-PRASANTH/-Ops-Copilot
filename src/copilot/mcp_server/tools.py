@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from copilot.db.repositories import OpsRepository
 from copilot.schemas.mcp import MCPToolCallResult, MCPToolDefinition
@@ -16,39 +16,52 @@ from copilot.schemas.mcp import MCPToolCallResult, MCPToolDefinition
 # -----------------------------------------------------------------------------
 # Strict Pydantic Argument Schemas (input validation before parameterized SQL)
 # -----------------------------------------------------------------------------
-class ListIncidentsArgs(BaseModel):
-    status: Literal["open", "acknowledged", "mitigating", "resolved"] | None = None
-    severity: Literal["P0", "P1", "P2", "P3"] | None = None
-    service_name: str | None = Field(default=None, max_length=64, pattern=r"^[a-z0-9\-]+$")
-    limit: int = Field(default=10, ge=1, le=50)
+class ListEmployeesArgs(BaseModel):
+    department: str | None = Field(default=None, pattern=r"^[a-z0-9\-_]+$")
+    employment_type: Literal["full_time", "intern", "contractor"] | None = None
+    limit: int = Field(default=20, ge=1, le=50)
 
 
-class GetServiceHealthArgs(BaseModel):
-    service_name: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z0-9\-]+$")
+class GetEmployeeArgs(BaseModel):
+    employee_id: int | None = Field(default=None, ge=1)
+    employee_name: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=80,
+        pattern=r"^[A-Za-z0-9\-_. ]+$",
+    )
+
+    @model_validator(mode="after")
+    def _require_identifier(self) -> GetEmployeeArgs:
+        if self.employee_id is None and not self.employee_name:
+            raise ValueError("Provide either employee_id or employee_name")
+        return self
 
 
-class GetDeploymentHistoryArgs(BaseModel):
-    service_name: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z0-9\-]+$")
-    limit: int = Field(default=5, ge=1, le=20)
+class ListLeaveRequestsArgs(BaseModel):
+    status: Literal["pending", "approved", "rejected", "cancelled"] | None = None
+    department: str | None = Field(default=None, pattern=r"^[a-z0-9\-_]+$")
+    leave_type: Literal["annual", "sick", "wfh", "parental"] | None = None
+    limit: int = Field(default=20, ge=1, le=50)
 
 
-class CreateIncidentArgs(BaseModel):
-    title: str = Field(..., min_length=5, max_length=200)
-    service_name: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z0-9\-]+$")
-    severity: Literal["P0", "P1", "P2", "P3"]
-    description: str = Field(..., min_length=5, max_length=1000)
-    owner: str = Field(default="copilot-agent", min_length=2, max_length=64)
+class GetLeaveRequestArgs(BaseModel):
+    request_id: int = Field(..., ge=1)
 
 
-class UpdateIncidentStatusArgs(BaseModel):
-    incident_id: int = Field(..., ge=1)
-    new_status: Literal["open", "acknowledged", "mitigating", "resolved"]
-    resolution_note: str = Field(default="", max_length=1000)
+class CreateLeaveRequestArgs(BaseModel):
+    employee_id: int = Field(..., ge=1)
+    leave_type: Literal["annual", "sick", "wfh", "parental"]
+    days_requested: int = Field(..., ge=1, le=90)
+    start_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    reason: str = Field(..., min_length=3, max_length=500)
 
 
-class AcknowledgeAlertArgs(BaseModel):
-    incident_id: int = Field(..., ge=1)
-    owner: str = Field(..., min_length=2, max_length=64)
+class UpdateLeaveStatusArgs(BaseModel):
+    request_id: int = Field(..., ge=1)
+    new_status: Literal["pending", "approved", "rejected", "cancelled"]
+    reviewed_by: str = Field(default="", max_length=64, pattern=r"^[a-z0-9\-_]*$")
+    reviewer_note: str = Field(default="", max_length=500)
 
 
 @dataclass(slots=True)
@@ -89,46 +102,49 @@ class MCPToolRegistry:
 
     def _register_builtin_tools(self) -> None:
         self._register(
-            name="list_incidents",
-            description="List operational incidents filtered by status, severity, or service_name.",
-            args_model=ListIncidentsArgs,
+            name="list_employees",
+            description="List company employees filtered by department or employment_type.",
+            args_model=ListEmployeesArgs,
             mutating=False,
-            handler=self._handle_list_incidents,
+            handler=self._handle_list_employees,
         )
         self._register(
-            name="get_service_health",
-            description="Fetch current service tier, health status, active version, and error budget.",
-            args_model=GetServiceHealthArgs,
+            name="get_employee",
+            description="Look up an employee's role, manager, and leave balances by employee_id or employee_name.",
+            args_model=GetEmployeeArgs,
             mutating=False,
-            handler=self._handle_get_service_health,
+            handler=self._handle_get_employee,
         )
         self._register(
-            name="get_deployment_history",
-            description="Fetch recent production/canary deployments for a given service.",
-            args_model=GetDeploymentHistoryArgs,
+            name="list_leave_requests",
+            description="List employee leave requests filtered by status, department, or leave_type.",
+            args_model=ListLeaveRequestsArgs,
             mutating=False,
-            handler=self._handle_get_deployment_history,
+            handler=self._handle_list_leave_requests,
         )
         self._register(
-            name="create_incident",
-            description="Create a new operational incident in PostgreSQL (mutating write tool).",
-            args_model=CreateIncidentArgs,
-            mutating=True,
-            handler=self._handle_create_incident,
+            name="get_leave_request",
+            description="Fetch full details for a single leave request by request_id.",
+            args_model=GetLeaveRequestArgs,
+            mutating=False,
+            handler=self._handle_get_leave_request,
         )
         self._register(
-            name="update_incident_status",
-            description="Transition an existing incident status (e.g. open -> mitigating -> resolved).",
-            args_model=UpdateIncidentStatusArgs,
+            name="create_leave_request",
+            description="Create a new employee leave request in PostgreSQL (mutating write tool).",
+            args_model=CreateLeaveRequestArgs,
             mutating=True,
-            handler=self._handle_update_incident_status,
+            handler=self._handle_create_leave_request,
         )
         self._register(
-            name="acknowledge_alert",
-            description="Acknowledge an incident and assign an on-call owner.",
-            args_model=AcknowledgeAlertArgs,
+            name="update_leave_status",
+            description=(
+                "Approve, reject, or cancel a leave request in PostgreSQL and deduct "
+                "annual/sick leave balance upon approval (mutating write tool)."
+            ),
+            args_model=UpdateLeaveStatusArgs,
             mutating=True,
-            handler=self._handle_acknowledge_alert,
+            handler=self._handle_update_leave_status,
         )
 
     def list_definitions(self) -> list[MCPToolDefinition]:
@@ -185,79 +201,77 @@ class MCPToolRegistry:
             )
 
     # --- Handlers ---
-    async def _handle_list_incidents(self, args: ListIncidentsArgs) -> dict[str, Any]:
-        rows = await self.ops_repo.list_incidents(
-            status=args.status,
-            severity=args.severity,
-            service_name=args.service_name,
+    async def _handle_list_employees(self, args: ListEmployeesArgs) -> dict[str, Any]:
+        rows = await self.ops_repo.list_employees(
+            department=args.department,
+            employment_type=args.employment_type,
             limit=args.limit,
         )
-        return {"data": {"incidents": rows, "count": len(rows)}}
+        return {"data": {"employees": rows, "count": len(rows)}}
 
-    async def _handle_get_service_health(self, args: GetServiceHealthArgs) -> dict[str, Any]:
-        svc = await self.ops_repo.get_service_health(args.service_name)
-        if not svc:
-            raise ValueError(f"Service '{args.service_name}' not found")
-        return {"data": svc}
+    async def _handle_get_employee(self, args: GetEmployeeArgs) -> dict[str, Any]:
+        emp = await self.ops_repo.get_employee(
+            employee_id=args.employee_id,
+            employee_name=args.employee_name,
+        )
+        if not emp:
+            ident = args.employee_id or args.employee_name
+            raise ValueError(f"Employee '{ident}' not found")
+        return {"data": emp}
 
-    async def _handle_get_deployment_history(
-        self, args: GetDeploymentHistoryArgs
-    ) -> dict[str, Any]:
-        rows = await self.ops_repo.get_deployment_history(args.service_name, limit=args.limit)
-        return {"data": {"service_name": args.service_name, "deployments": rows, "count": len(rows)}}
+    async def _handle_list_leave_requests(self, args: ListLeaveRequestsArgs) -> dict[str, Any]:
+        rows = await self.ops_repo.list_leave_requests(
+            status=args.status,
+            department=args.department,
+            leave_type=args.leave_type,
+            limit=args.limit,
+        )
+        return {"data": {"leave_requests": rows, "count": len(rows)}}
 
-    async def _handle_create_incident(self, args: CreateIncidentArgs) -> dict[str, Any]:
-        created = await self.ops_repo.create_incident(
-            title=args.title,
-            service_name=args.service_name,
-            severity=args.severity,
-            description=args.description,
-            owner=args.owner,
+    async def _handle_get_leave_request(self, args: GetLeaveRequestArgs) -> dict[str, Any]:
+        req = await self.ops_repo.get_leave_request(args.request_id)
+        if not req:
+            raise ValueError(f"Leave request #{args.request_id} not found")
+        return {"data": req}
+
+    async def _handle_create_leave_request(self, args: CreateLeaveRequestArgs) -> dict[str, Any]:
+        created = await self.ops_repo.create_leave_request(
+            employee_id=args.employee_id,
+            leave_type=args.leave_type,
+            days_requested=args.days_requested,
+            start_date=args.start_date,
+            reason=args.reason,
         )
         return {
             "data": created,
             "expected_post_state": {
-                "entity_type": "incident",
-                "entity_id": created["incident_id"],
+                "entity_type": "leave_request",
+                "entity_id": created["request_id"],
                 "expected": {
-                    "service_name": args.service_name,
-                    "severity": args.severity,
-                    "status": "open",
+                    "employee_id": args.employee_id,
+                    "leave_type": args.leave_type,
+                    "status": "pending",
                 },
             },
         }
 
-    async def _handle_update_incident_status(
-        self, args: UpdateIncidentStatusArgs
-    ) -> dict[str, Any]:
-        updated = await self.ops_repo.update_incident_status(
-            incident_id=args.incident_id,
+    async def _handle_update_leave_status(self, args: UpdateLeaveStatusArgs) -> dict[str, Any]:
+        updated = await self.ops_repo.update_leave_status(
+            request_id=args.request_id,
             new_status=args.new_status,
-            resolution_note=args.resolution_note,
+            reviewed_by=args.reviewed_by,
+            reviewer_note=args.reviewer_note,
         )
         expected: dict[str, Any] = {"status": args.new_status}
-        if args.resolution_note:
-            expected["resolution_note"] = args.resolution_note
+        if args.reviewed_by:
+            expected["reviewed_by"] = args.reviewed_by
+        if args.reviewer_note:
+            expected["reviewer_note"] = args.reviewer_note
         return {
             "data": updated,
             "expected_post_state": {
-                "entity_type": "incident",
-                "entity_id": args.incident_id,
+                "entity_type": "leave_request",
+                "entity_id": args.request_id,
                 "expected": expected,
             },
         }
-
-    async def _handle_acknowledge_alert(self, args: AcknowledgeAlertArgs) -> dict[str, Any]:
-        updated = await self.ops_repo.acknowledge_alert(
-            incident_id=args.incident_id,
-            owner=args.owner,
-        )
-        return {
-            "data": updated,
-            "expected_post_state": {
-                "entity_type": "incident",
-                "entity_id": args.incident_id,
-                "expected": {"status": "acknowledged", "owner": args.owner},
-            },
-        }
-

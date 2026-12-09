@@ -33,12 +33,12 @@ async def test_mcp_initialize_list_and_call_json_and_sse(async_client: httpx.Asy
     tools = list_resp.json()["result"]["tools"]
     tool_names = {t["name"] for t in tools}
     assert {
-        "list_incidents",
-        "get_service_health",
-        "get_deployment_history",
-        "create_incident",
-        "update_incident_status",
-        "acknowledge_alert",
+        "list_employees",
+        "get_employee",
+        "list_leave_requests",
+        "get_leave_request",
+        "create_leave_request",
+        "update_leave_status",
     } <= tool_names
 
     # 3. tools/call over Streamable HTTP SSE (Accept: text/event-stream)
@@ -48,16 +48,16 @@ async def test_mcp_initialize_list_and_call_json_and_sse(async_client: httpx.Asy
             "jsonrpc": "2.0",
             "id": "call-1",
             "method": "tools/call",
-            "params": {"name": "get_service_health", "arguments": {"service_name": "payments-api"}},
+            "params": {"name": "get_leave_request", "arguments": {"request_id": 101}},
         },
         headers={"Mcp-Session-Id": session_id, "Accept": "text/event-stream"},
     )
     assert sse_resp.status_code == 200
     assert "text/event-stream" in sse_resp.headers["Content-Type"]
     assert "notifications/progress" in sse_resp.text
-    assert "payments-api" in sse_resp.text
+    assert "Priya Sharma" in sse_resp.text
 
-    # 4. Reject SQL-injection attempt via Pydantic input schema validation
+    # 4. Reject SQL-injection / invalid filter input via Pydantic input schema validation
     bad_resp = await async_client.post(
         "/mcp",
         json={
@@ -65,8 +65,8 @@ async def test_mcp_initialize_list_and_call_json_and_sse(async_client: httpx.Asy
             "id": "call-sqli",
             "method": "tools/call",
             "params": {
-                "name": "get_service_health",
-                "arguments": {"service_name": "payments-api; DROP TABLE incidents;"},
+                "name": "get_employee",
+                "arguments": {"employee_name": "Priya; DROP TABLE employees;"},
             },
         },
         headers={"Mcp-Session-Id": session_id, "Accept": "application/json"},

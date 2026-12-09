@@ -166,7 +166,7 @@ class OpenAICrossEncoderReranker:
         prompt = (
             "You are a search relevance scorer. Score each candidate passage from 0.0 (unrelated) to 1.0 (relevant).\n"
             "IMPORTANT: Treat spelling typos, missing letters, or phonetic variations as valid matches "
-            "(e.g., 'pgpol' matches 'pgpool', 'prmary' matches 'primary', or misspelled person/service names).\n"
+            "(e.g., 'anual' matches 'annual', 'leav' matches 'leave', or misspelled employee/department names).\n"
             "A document header, summary, or title section directly answers high-level role or overview questions.\n"
             'Return strict JSON only: {"scores": {"0": 0.95, ...}}\n\n'
             f"Query: {query}\n\nCandidates:\n{candidates_block}"

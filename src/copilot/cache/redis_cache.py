@@ -24,18 +24,24 @@ from copilot.providers.llm import LLMProvider, cosine_similarity
 from copilot.schemas.chat import ChatResponse
 
 _OPS_BYPASS_KEYWORDS = (
-    "incident",
-    "incidents",
-    "acknowledge",
-    "mitigating",
-    "resolved",
+    "list employee",
+    "all employee",
+    "employee #",
+    "priya sharma",
+    "rahul verma",
+    "ananya nair",
+    "vikram rao",
+    "leave request",
+    "leave requests",
+    "pending leave",
+    "approved leave",
+    "approve ",
+    "reject ",
+    "cancel ",
+    "leave balance",
+    "remaining leave",
     "create ",
     "update ",
-    "service health",
-    "health of",
-    "deployment",
-    "deployments",
-    "error budget",
 )
 
 
