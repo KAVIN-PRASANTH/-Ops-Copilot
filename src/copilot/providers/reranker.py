@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+from difflib import SequenceMatcher
 from typing import Protocol
 
 from copilot.config import Settings
@@ -29,10 +30,12 @@ class CrossEncoderReranker(Protocol):
 class HeuristicCrossEncoderReranker:
     """Deterministic pairwise query-chunk cross-scorer for fast offline/CI execution.
 
-    Scores exact term coverage, contiguous bigram overlap, heading/service alignment,
-    and dense+lexical RRF prior normalized to [0, 1]. Queries with near-zero term overlap
-    score below ABSTENTION_SCORE_THRESHOLD so out-of-domain queries cleanly abstain.
+    Scores exact & fuzzy term coverage (handling minor typos like 'kavinn' -> 'kavin'),
+    contiguous bigram overlap, heading/service alignment, and dense+lexical RRF prior
+    normalized to [0, 1]. Queries with near-zero relevance score below threshold.
     """
+
+    FUZZY_RATIO_THRESHOLD = 0.78
 
     @staticmethod
     def _meaningful_terms(text: str) -> list[str]:
@@ -46,6 +49,23 @@ class HeuristicCrossEncoderReranker:
                     expanded.append(part)
         return expanded
 
+    @classmethod
+    def _term_match_weight(cls, q_term: str, doc_terms: set[str]) -> float:
+        if q_term in doc_terms:
+            return 1.0
+        if len(q_term) < 4:
+            return 0.0
+        best_ratio = 0.0
+        for d_term in doc_terms:
+            if len(d_term) < 4 or abs(len(d_term) - len(q_term)) > 3:
+                continue
+            ratio = SequenceMatcher(None, q_term, d_term).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+        if best_ratio >= cls.FUZZY_RATIO_THRESHOLD:
+            return round(best_ratio * 0.9, 3)
+        return 0.0
+
     def score_pair(self, query: str, chunk: DocumentChunk) -> float:
         q_terms = self._meaningful_terms(query)
         if not q_terms:
@@ -55,21 +75,21 @@ class HeuristicCrossEncoderReranker:
         doc_text = f"{chunk.section} {chunk.source} {chunk.content}".lower()
         doc_terms = set(self._meaningful_terms(doc_text))
 
-        # 1. Term coverage ratio
-        matched = q_unique & doc_terms
-        coverage = len(matched) / len(q_unique)
+        # 1. Exact + fuzzy term coverage ratio
+        total_weight = sum(self._term_match_weight(qt, doc_terms) for qt in q_unique)
+        coverage = total_weight / len(q_unique)
 
         # 2. Exact phrase / bigram proximity boost
         q_bigrams = {f"{q_terms[i]} {q_terms[i+1]}" for i in range(len(q_terms) - 1)}
         bigram_hits = sum(1 for bg in q_bigrams if bg in doc_text)
         bigram_boost = (bigram_hits / max(1, len(q_bigrams))) * 0.25 if q_bigrams else 0.0
 
-        # 3. Prior from dense vector + RRF score (only applied when lexical match exists)
+        # 3. Prior from dense vector + RRF score
         rrf_prior = min(1.0, (chunk.rrf_score or 0.0) * 25.0) * 0.15
         vector_prior = max(0.0, chunk.vector_score or 0.0) * 0.15
 
         if coverage == 0.0:
-            # Strict relevance floor: if zero query content terms match, keep below threshold
+            # Strict relevance floor: zero lexical/fuzzy match stays below threshold
             return round(min(0.18, vector_prior * 0.8), 4)
 
         raw = 0.62 * coverage + bigram_boost + rrf_prior + vector_prior
@@ -121,11 +141,19 @@ class HuggingFaceCrossEncoderReranker:
 
 
 class OpenAICrossEncoderReranker:
-    """LLM pointwise/listwise relevance reranker using the configured OpenAI chat model."""
+    """LLM relevance reranker handling semantic intent, synonyms, and spelling typos."""
 
     def __init__(self, llm: LLMProvider) -> None:
         self.llm = llm
         self._fallback = HeuristicCrossEncoderReranker()
+
+    @staticmethod
+    def _extract_json_scores(raw_text: str) -> dict[str, float]:
+        match = re.search(r"\{.*\}", raw_text, flags=re.DOTALL)
+        if not match:
+            raise ValueError("No JSON object found in reranker response")
+        parsed = json.loads(match.group(0))
+        return parsed.get("scores", {})
 
     async def rerank(
         self, query: str, chunks: list[DocumentChunk], *, top_k: int = 5
@@ -133,12 +161,14 @@ class OpenAICrossEncoderReranker:
         if not chunks:
             return []
         candidates_block = "\n\n".join(
-            f"ID={i} [{c.source}:{c.page}] {c.content[:400]}" for i, c in enumerate(chunks)
+            f"ID={i} [{c.source}:{c.page}] {c.content[:500]}" for i, c in enumerate(chunks)
         )
         prompt = (
-            "Score each candidate passage's relevance to the query from 0.0 (irrelevant) "
-            "to 1.0 (directly answers the query). Return strict JSON: "
-            '{"scores": {"0": 0.92, ...}}\n\n'
+            "You are a search relevance scorer. Score each candidate passage from 0.0 (unrelated) to 1.0 (relevant).\n"
+            "IMPORTANT: Treat spelling typos, missing letters, or phonetic variations as valid matches "
+            "(e.g., 'pgpol' matches 'pgpool', 'prmary' matches 'primary', or misspelled person/service names).\n"
+            "A document header, summary, or title section directly answers high-level role or overview questions.\n"
+            'Return strict JSON only: {"scores": {"0": 0.95, ...}}\n\n'
             f"Query: {query}\n\nCandidates:\n{candidates_block}"
         )
         try:
@@ -148,10 +178,9 @@ class OpenAICrossEncoderReranker:
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.0,
-                max_tokens=300,
+                max_tokens=400,
             )
-            parsed = json.loads(resp.text)
-            score_map: dict[str, float] = parsed.get("scores", {})
+            score_map = self._extract_json_scores(resp.text)
             scored: list[DocumentChunk] = []
             for idx, chunk in enumerate(chunks):
                 copied = chunk.model_copy(deep=True)
@@ -159,6 +188,13 @@ class OpenAICrossEncoderReranker:
                     max(0.0, min(1.0, float(score_map.get(str(idx), 0.0)))), 4
                 )
                 scored.append(copied)
+
+            # Guard against rare MoE all-zero nondeterminism when lexical/fuzzy overlap exists
+            if max((c.rerank_score or 0.0 for c in scored), default=0.0) == 0.0:
+                heuristic_scored = await self._fallback.rerank(query, chunks, top_k=top_k)
+                if max((c.rerank_score or 0.0 for c in heuristic_scored), default=0.0) >= 0.28:
+                    return heuristic_scored
+
             scored.sort(key=lambda c: c.rerank_score or 0.0, reverse=True)
             return scored[:top_k]
         except Exception:
@@ -172,4 +208,3 @@ def build_reranker(settings: Settings, llm: LLMProvider) -> CrossEncoderReranker
     if settings.reranker_backend == "openai":
         return OpenAICrossEncoderReranker(llm)
     return HeuristicCrossEncoderReranker()
-

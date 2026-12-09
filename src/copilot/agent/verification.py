@@ -9,20 +9,24 @@ from copilot.schemas.chat import ABSTENTION_TEXT, Citation
 from copilot.schemas.ingestion import DocumentChunk
 from copilot.schemas.mcp import MCPToolCallResult, StateVerificationResult
 
-_CITATION_TAG_RE = re.compile(r"\[([^\[\]:\s]+):(\d+)\]")
+# Matches [source:1], [source: 1], [source:1, 2], [source, page 1], [source, p. 1]
+_CITATION_BRACKET_RE = re.compile(
+    r"\[([^\[\]]+?)(?:\s*:\s*|\s*,\s*(?:page|p\.?)\s*|\s+(?:page|p\.?)\s*)(\d+(?:\s*,\s*\d+)*)\]",
+    re.IGNORECASE,
+)
+
+
+def _normalize_source_name(name: str) -> str:
+    """Normalize dots, whitespace, and casing so minor LLM filename variations match safely."""
+    collapsed = re.sub(r"\.+", ".", name.strip().lower())
+    return collapsed.strip("`\"' ")
 
 
 async def verify_mutating_tool_state(
     ops_repo: OpsRepository,
     tool_result: MCPToolCallResult,
 ) -> StateVerificationResult:
-    """Execute independent parameterized read-back SQL assertion after a mutating MCP call.
-
-    Confirms:
-    1. The target database record exists after mutation.
-    2. Every field in `expected_post_state["expected"]` matches persisted DB state.
-    3. An audit entry exists in `ops_audit_log` for traceability.
-    """
+    """Execute independent parameterized read-back SQL assertion after a mutating MCP call."""
     expected_spec = tool_result.expected_post_state or {}
     entity_type = str(expected_spec.get("entity_type", "incident"))
     entity_id = expected_spec.get("entity_id", "")
@@ -100,51 +104,67 @@ def validate_and_extract_citations(
 ) -> tuple[str, list[Citation], bool]:
     """Validate [source:page] inline citations against retrieved chunks and enforce abstention.
 
-    Returns: (sanitized_answer, valid_citations, abstained)
+    Normalizes minor LLM formatting variations (e.g. `[file.pdf: 1]` -> `[file..pdf:1]`)
+    while stripping fabricated citations pointing to non-retrieved sources or pages.
     """
     if answer.strip().lower() == ABSTENTION_TEXT:
         return ABSTENTION_TEXT, [], True
 
     chunk_index: dict[tuple[str, int], DocumentChunk] = {}
+    norm_source_lookup: dict[str, str] = {}
     for chunk in retrieved_chunks:
         key = (chunk.source, chunk.page)
         if key not in chunk_index:
             chunk_index[key] = chunk
+        norm = _normalize_source_name(chunk.source)
+        norm_source_lookup.setdefault(norm, chunk.source)
+        stem = norm.rsplit(".", 1)[0]
+        norm_source_lookup.setdefault(stem, chunk.source)
 
-    found_tags = _CITATION_TAG_RE.findall(answer)
     valid_citations: list[Citation] = []
     seen_keys: set[tuple[str, int]] = set()
-    invalid_tags: list[str] = []
+    replacements: list[tuple[str, str]] = []
 
-    for source, page_str in found_tags:
-        page = int(page_str)
-        key = (source, page)
-        if key in chunk_index:
-            if key not in seen_keys:
-                chunk = chunk_index[key]
-                seen_keys.add(key)
-                valid_citations.append(
-                    Citation(
-                        tag=f"[{source}:{page}]",
-                        source=source,
-                        page=page,
-                        section=chunk.section,
-                        rerank_score=chunk.rerank_score,
-                        snippet=chunk.content[:180],
+    for match in _CITATION_BRACKET_RE.finditer(answer):
+        full_match = match.group(0)
+        raw_source = match.group(1)
+        pages = [int(p.strip()) for p in match.group(2).split(",") if p.strip()]
+
+        resolved_source = norm_source_lookup.get(_normalize_source_name(raw_source), raw_source)
+        matched_tags: list[str] = []
+        for page in pages:
+            key = (resolved_source, page)
+            if key in chunk_index:
+                canonical_tag = f"[{resolved_source}:{page}]"
+                matched_tags.append(canonical_tag)
+                if key not in seen_keys:
+                    chunk = chunk_index[key]
+                    seen_keys.add(key)
+                    valid_citations.append(
+                        Citation(
+                            tag=canonical_tag,
+                            source=resolved_source,
+                            page=page,
+                            section=chunk.section,
+                            rerank_score=chunk.rerank_score,
+                            snippet=chunk.content[:180],
+                        )
                     )
-                )
+        if matched_tags:
+            replacements.append((full_match, " ".join(matched_tags)))
         else:
-            invalid_tags.append(f"[{source}:{page}]")
+            replacements.append((full_match, ""))
 
     sanitized = answer
-    for bad_tag in invalid_tags:
-        sanitized = sanitized.replace(bad_tag, "").strip()
+    for original, replacement in replacements:
+        sanitized = sanitized.replace(original, replacement)
+    sanitized = re.sub(r" {2,}", " ", sanitized).strip()
 
     # For pure RAG queries, require confident retrieval AND >=1 valid [source:page] citation
     if route == "rag" and (not retrieval_confident or not valid_citations):
         return ABSTENTION_TEXT, [], True
 
-    # For hybrid queries where docs exist, ensure doc citations are valid; if neither docs nor tools succeeded, abstain
+    # For hybrid queries, abstain only if neither valid doc citations nor tool outputs exist
     if route == "hybrid" and not valid_citations and not has_tool_results:
         return ABSTENTION_TEXT, [], True
 

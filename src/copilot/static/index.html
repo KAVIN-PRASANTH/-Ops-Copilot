@@ -85,12 +85,6 @@
           <input id="filterService" placeholder="Optional metadata filter service (e.g. payments-api)" style="flex:1" />
           <button onclick="sendStream()">Stream Query</button>
         </div>
-        <div class="row">
-          <button class="secondary" onclick="preset('How do we mitigate payments-api pgpool saturation and high p99 latency?', 'payments-api')">Hybrid RAG (Cit)</button>
-          <button class="secondary" onclick="preset('List open incidents and get service health for payments-api', '')">MCP Read SQL</button>
-          <button class="secondary" onclick="preset('Update incident #101 status to mitigating due to pgpool drain', '')">MCP Write + Verify</button>
-          <button class="secondary" onclick="preset('What is the corporate cafeteria vegan pizza schedule?', '')">Abstention Gate</button>
-        </div>
       </div>
 
       <div class="card">
@@ -119,11 +113,6 @@
   </main>
 
   <script>
-    function preset(q, svc) {
-      document.getElementById('queryInput').value = q;
-      document.getElementById('filterService').value = svc;
-    }
-
     async function refreshHealth() {
       const r = await fetch('/health');
       const d = await r.json();
@@ -183,6 +172,8 @@
           const payload = JSON.parse(dataStr);
           if (evt === 'token') {
             answerBox.textContent += payload.data.token;
+          } else if (evt === 'replace') {
+            answerBox.textContent = payload.data.answer;
           } else if (evt === 'step') {
             traceLog.innerHTML += `<div>[STEP] ${payload.data.node}: ${JSON.stringify(payload.data)}</div>`;
           } else if (evt === 'retrieval') {

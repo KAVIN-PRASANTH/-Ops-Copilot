@@ -186,15 +186,17 @@ def build_rag_synthesis_messages(
         )
     tools_block = "\n".join(tool_summaries) if tool_summaries else "None"
 
+    example_tag = chunks[0].citation_tag if chunks else "[source:page]"
     system_prompt = (
         "You are an Enterprise Knowledge & Ops Copilot.\n"
         "STRICT GROUNDING RULES:\n"
-        "1. Every factual claim derived from documentation MUST include an exact inline citation "
-        "in the format [source:page] matching the provided evidence headers.\n"
-        "2. Never invent citations, numbers, or database state.\n"
-        "3. If documentation evidence is insufficient to answer a documentation question, "
-        f"reply with exact phrase: {ABSTENTION_TEXT}\n"
-        "4. When reporting operational database actions, summarize tool outputs and post-action "
+        "1. Every factual claim derived from documentation MUST include an inline citation "
+        f"in the format [source:page] matching the provided evidence headers (example: {example_tag}).\n"
+        "2. Recognize minor user spelling typos (e.g. 'pgpol' for 'pgpool' or misspelled names/terms) when the retrieved evidence matches.\n"
+        "3. Never invent citations, numbers, or database state.\n"
+        "4. Only reply with the exact phrase "
+        f"'{ABSTENTION_TEXT}' if none of the provided evidence or tool outputs relate to the question.\n"
+        "5. When reporting operational database actions, summarize tool outputs and post-action "
         "SQL state-verification results accurately."
     )
     user_prompt = (
@@ -257,10 +259,8 @@ class AgentNodes:
                     temperature=0.0,
                     max_tokens=300,
                 )
-                raw_json = resp.text.strip()
-                if raw_json.startswith("```"):
-                    raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.DOTALL)
-                parsed = json.loads(raw_json)
+                json_match = re.search(r"\{.*\}", resp.text, flags=re.DOTALL)
+                parsed = json.loads(json_match.group(0)) if json_match else {}
                 candidate_route = parsed.get("route")
                 if candidate_route in ("rag", "mcp_ops", "hybrid"):
                     route = candidate_route
@@ -460,6 +460,16 @@ class AgentNodes:
             tool_calls=tool_calls,
             verifications=verifications,
         )
+        if state.get("defer_llm_generation", False):
+            steps.append("synthesize_answer -> prepared messages for live token streaming")
+            return {
+                "step_count": step_count,
+                "steps": steps,
+                "answer": "",
+                "abstained": False,
+                "llm_messages": messages,
+            }
+
         t0 = time.perf_counter()
         resp = await self.llm.generate(messages, temperature=0.0, max_tokens=700)
         llm_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -479,6 +489,15 @@ class AgentNodes:
         """Enforce [source:page] citation validity and abstention fallback."""
         step_count = state.get("step_count", 0) + 1
         steps = list(state.get("steps", []))
+
+        if state.get("defer_llm_generation", False) and not state.get("abstained", False):
+            steps.append("citation_guardrail -> deferred until SSE token stream completes")
+            return {
+                "step_count": step_count,
+                "steps": steps,
+                "citations": [],
+                "abstained": False,
+            }
 
         sanitized, citations, abstained = validate_and_extract_citations(
             answer=state.get("answer", ""),

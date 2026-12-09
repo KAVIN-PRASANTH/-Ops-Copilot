@@ -83,6 +83,7 @@ class SSEEvent(BaseModel):
         "tool_call",
         "verification",
         "token",
+        "replace",
         "citations",
         "telemetry",
         "done",

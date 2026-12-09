@@ -63,3 +63,55 @@ async def test_hybrid_retriever_metadata_prefilter_and_abstention() -> None:
     assert out_ood.confident is False
     assert out_ood.chunks == []
 
+
+@pytest.mark.asyncio
+async def test_fuzzy_reranker_matches_minor_typos_without_breaking_abstention() -> None:
+    reranker = HeuristicCrossEncoderReranker()
+    chunk = DocumentChunk(
+        chunk_id="architecture-guide..pdf::p1::c0",
+        source="architecture-guide..pdf",
+        page=1,
+        section="Summary",
+        content="Platform team built Hybrid RAG and LangGraph systems in Python.",
+        rrf_score=0.032,
+        vector_score=0.65,
+    )
+    typo_scored = await reranker.rerank("platfrm team langgrph", [chunk], top_k=1)
+    assert (typo_scored[0].rerank_score or 0.0) >= 0.45
+
+    ood_scored = await reranker.rerank("cafeteria vegan pizza", [chunk], top_k=1)
+    assert (ood_scored[0].rerank_score or 0.0) < 0.25
+
+
+@pytest.mark.asyncio
+async def test_openai_reranker_safeguards_against_all_zero_moe_blip() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from copilot.providers.llm import LLMResponse
+    from copilot.providers.reranker import OpenAICrossEncoderReranker
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(
+        return_value=LLMResponse(
+            text='{"scores": {"0": 0.0}}',
+            prompt_tokens=10,
+            completion_tokens=10,
+            model="test",
+        )
+    )
+    reranker = OpenAICrossEncoderReranker(mock_llm)
+    chunk = DocumentChunk(
+        chunk_id="architecture-guide..pdf::p1::c0",
+        source="architecture-guide..pdf",
+        page=1,
+        section="Summary",
+        content="Applied AI Engineer Python LLM Systems pgpool runbook",
+        rrf_score=0.031,
+        vector_score=0.22,
+    )
+    typo_res = await reranker.rerank("what is the prmary role of enginer", [chunk], top_k=1)
+    assert (typo_res[0].rerank_score or 0.0) >= 0.28
+
+    ood_res = await reranker.rerank("cafeteria vegan pizza menu", [chunk], top_k=1)
+    assert (ood_res[0].rerank_score or 0.0) == 0.0
+

@@ -291,10 +291,14 @@ class OpenAIProvider:
         tokens = response.usage.total_tokens if response.usage else 0
         return vectors, tokens
 
-    def _chat_extra_kwargs(self) -> dict:
-        if self.provider_name == "nvidia" and "nemotron" in self.model_name.lower():
-            return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
-        return {}
+    def _chat_extra_kwargs(self, *, temperature: float = 0.0) -> dict:
+        kwargs: dict = {}
+        if self.provider_name == "nvidia":
+            if temperature == 0.0:
+                kwargs["seed"] = 42
+            if "nemotron" in self.model_name.lower():
+                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        return kwargs
 
     async def generate(
         self,
@@ -308,7 +312,7 @@ class OpenAIProvider:
             messages=messages,  # type: ignore[arg-type]
             temperature=temperature,
             max_tokens=max_tokens,
-            **self._chat_extra_kwargs(),
+            **self._chat_extra_kwargs(temperature=temperature),
         )
         text = response.choices[0].message.content or ""
         usage = response.usage
@@ -333,7 +337,7 @@ class OpenAIProvider:
             max_tokens=max_tokens,
             stream=True,
             stream_options={"include_usage": True},
-            **self._chat_extra_kwargs(),
+            **self._chat_extra_kwargs(temperature=temperature),
         )
         prompt_tokens = 0
         completion_tokens = 0

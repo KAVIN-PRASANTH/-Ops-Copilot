@@ -13,7 +13,6 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from copilot.agent.nodes import build_rag_synthesis_messages
 from copilot.agent.verification import validate_and_extract_citations
 from copilot.api.dependencies import AppContainer
 from copilot.schemas.chat import ABSTENTION_TEXT, ChatRequest, ChatResponse, Citation, SSEEvent
@@ -295,6 +294,7 @@ def create_api_router() -> APIRouter:
                     query=payload.query,
                     metadata_filters=payload.metadata_filters,
                     top_k=payload.top_k,
+                    defer_llm_generation=c.settings.is_live_llm,
                 ):
                     accumulated.update(delta)
                     yield SSEEvent(
@@ -343,14 +343,9 @@ def create_api_router() -> APIRouter:
                 abstained = accumulated.get("abstained", False)
 
                 if not abstained and c.settings.is_live_llm and accumulated.get("llm_messages"):
-                    # In live LLM mode, stream fresh tokens directly to client and re-verify citations
+                    # Stream tokens once directly from live LLM and validate citations afterward
                     t_llm = time.perf_counter()
-                    messages = build_rag_synthesis_messages(
-                        query=payload.query,
-                        chunks=accumulated.get("retrieved_chunks", []),
-                        tool_calls=accumulated.get("tool_calls", []),
-                        verifications=accumulated.get("state_verifications", []),
-                    )
+                    messages = accumulated["llm_messages"]
                     streamed_parts: list[str] = []
                     async for delta_tok in c.llm.stream_generate(messages):
                         if delta_tok.token:
@@ -369,6 +364,8 @@ def create_api_router() -> APIRouter:
                             tc.success for tc in accumulated.get("tool_calls", [])
                         ),
                     )
+                    if abstained:
+                        yield SSEEvent(event="replace", data={"answer": answer}).encode()
                 else:
                     words = answer.split(" ")
                     for idx, word in enumerate(words):

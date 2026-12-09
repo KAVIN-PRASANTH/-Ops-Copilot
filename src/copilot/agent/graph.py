@@ -154,6 +154,7 @@ class CopilotAgentRunner:
         query: str,
         metadata_filters: dict[str, Any] | None = None,
         top_k: int | None = None,
+        defer_llm_generation: bool = False,
     ) -> AgentState:
         return {
             "request_id": request_id,
@@ -164,6 +165,7 @@ class CopilotAgentRunner:
             "max_steps": self.settings.agent_max_steps,
             "max_retries": self.settings.agent_max_retries,
             "enable_sql_state_verification": self.settings.enable_sql_state_verification,
+            "defer_llm_generation": defer_llm_generation,
             "step_count": 0,
             "retry_count": 0,
             "steps": [],
@@ -209,6 +211,7 @@ class CopilotAgentRunner:
         query: str,
         metadata_filters: dict[str, Any] | None = None,
         top_k: int | None = None,
+        defer_llm_generation: bool = False,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Yield `(node_name, node_state_delta)` as each LangGraph node finishes."""
         initial = self._initial_state(
@@ -217,6 +220,7 @@ class CopilotAgentRunner:
             query=query,
             metadata_filters=metadata_filters,
             top_k=top_k,
+            defer_llm_generation=defer_llm_generation,
         )
         async for update in self.graph.astream(initial, stream_mode="updates"):
             for node_name, delta in update.items():

@@ -21,6 +21,7 @@ class AgentState(TypedDict, total=False):
     max_steps: int
     max_retries: int
     enable_sql_state_verification: bool
+    defer_llm_generation: bool
 
     # Routing & control-flow guardrails
     route: Literal["rag", "mcp_ops", "hybrid"]

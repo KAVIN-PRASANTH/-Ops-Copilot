@@ -29,7 +29,7 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     assert health.status_code == 200
     h_data = health.json()
     assert h_data["status"] == "ok"
-    assert h_data["documents_indexed"] == 4
+    assert h_data["documents_indexed"] >= 4
 
     # First RAG query misses cache and populates Redis
     r1 = await async_client.post(

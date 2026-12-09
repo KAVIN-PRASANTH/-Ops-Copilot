@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -60,10 +61,8 @@ async def judge_faithfulness(
                 temperature=0.0,
                 max_tokens=200,
             )
-            raw_judge = resp.text.strip()
-            if raw_judge.startswith("```"):
-                raw_judge = raw_judge.strip("`").removeprefix("json").strip()
-            parsed = json.loads(raw_judge)
+            json_match = re.search(r"\{.*\}", resp.text, flags=re.DOTALL)
+            parsed = json.loads(json_match.group(0)) if json_match else {}
             score = float(parsed.get("score", 0.0))
             faithful = bool(parsed.get("faithful", score >= 0.8))
             return FaithfulnessJudgeResult(
