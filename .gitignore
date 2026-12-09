@@ -14,6 +14,8 @@ venv/
 .env.local
 *.db
 *.sqlite
+data/docs/*
+!data/docs/.gitkeep
 
 # Test & lint caches
 .pytest_cache/

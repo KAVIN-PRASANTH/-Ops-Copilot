@@ -119,7 +119,7 @@ def generate_default_pdf() -> Path:
             "  falls back transparently to live LangGraph + pgvector execution without failing requests.",
         ],
     ]
-    out = Path(__file__).resolve().parents[1] / "data" / "docs" / "k8s-architecture-guide.pdf"
+    out = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "docs" / "k8s-architecture-guide.pdf"
     build_multi_page_pdf(pages, out)
     return out
 

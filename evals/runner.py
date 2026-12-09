@@ -116,7 +116,9 @@ async def run_evaluation_suite(
     )
     app = create_app(eval_settings, auto_seed_docs=False)
     container = app.state.container
-    await container.startup(auto_seed_docs=True)
+    await container.startup(auto_seed_docs=False)
+    fixtures_docs = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "docs"
+    await container.ingestion.ingest_directory(fixtures_docs)
 
     k = eval_settings.rerank_top_k
     retrieval_recalls: list[float] = []

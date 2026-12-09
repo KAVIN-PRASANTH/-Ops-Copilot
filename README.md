@@ -13,7 +13,7 @@ A production-structured AI & Python engineering platform combining:
 
 ```text
 enterprise-ops-copilot/
-├── data/docs/                      # Sample Markdown runbooks/SOPs + multi-page technical PDF
+├── data/docs/                      # Drop your PDF/Markdown docs here for local ingestion
 ├── db/init.sql                     # PostgreSQL + pgvector (HNSW + GIN) & operational SQL schema
 ├── evals/
 │   ├── dataset.json                # Golden eval cases (RAG, abstention, MCP read/write, hybrid)
@@ -35,7 +35,9 @@ enterprise-ops-copilot/
 │   ├── telemetry/                  # Per-query latency/token/cost metrics & rolling summary
 │   ├── static/index.html           # Interactive SSE demo console UI
 │   └── api/                        # FastAPI app, lifespan DI container, REST + SSE endpoints
-├── tests/                          # Unit, integration, and automated regression eval tests
+├── tests/
+│   ├── fixtures/docs/              # Sample runbooks, SOPs & multi-page PDF used by tests/evals
+│   └── ...                         # Unit, integration, and automated regression eval tests
 ├── Dockerfile
 ├── docker-compose.yml
 └── .github/workflows/ci.yml
@@ -93,7 +95,7 @@ LLM_PROVIDER=ollama
 2. **Free Cloud Managed PostgreSQL + pgvector + Redis** (if you don't want local Docker):
    - **Neon** (`neon.tech`) or **Supabase** (`supabase.com`) for managed PostgreSQL with `pgvector` pre-installed (`DATABASE_BACKEND=postgres`, `DATABASE_URL=postgresql://...?sslmode=require`).
    - **Upstash** (`upstash.com`) for free managed Redis (`REDIS_URL=rediss://...`).
-   - Start the server via `python -m copilot` (handles Windows `SelectorEventLoop` automatically for `psycopg3` async) or `uvicorn copilot.api.app:app --reload --port 8000` (auto-initializes `db/init.sql` with matching vector dimension and seeds `data/docs/`).
+   - Start the server via `python -m copilot` (handles Windows `SelectorEventLoop` automatically for `psycopg3` async) or `uvicorn copilot.api.app:app --reload --port 8000` (auto-initializes `db/init.sql` with matching vector dimension and ingests any files in `data/docs/`). Copy files from `tests/fixtures/docs/` into `data/docs/` if you want sample engineering docs loaded.
 
 ---
 

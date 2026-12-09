@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -87,7 +88,9 @@ def test_settings() -> Settings:
 async def copilot_app(test_settings: Settings) -> AsyncIterator[Any]:
     fake_redis = FakeRedis()
     app = create_app(test_settings, redis_client=fake_redis, auto_seed_docs=False)  # type: ignore[arg-type]
-    await app.state.container.startup(auto_seed_docs=True)
+    await app.state.container.startup(auto_seed_docs=False)
+    fixtures_docs = Path(__file__).resolve().parent / "fixtures" / "docs"
+    await app.state.container.ingestion.ingest_directory(fixtures_docs)
     try:
         yield app
     finally:

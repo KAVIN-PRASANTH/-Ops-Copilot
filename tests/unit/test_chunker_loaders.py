@@ -7,7 +7,7 @@ from copilot.ingestion.loaders import load_document
 
 
 def test_load_markdown_preserves_frontmatter_and_pages() -> None:
-    md_path = Path(__file__).resolve().parents[2] / "data" / "docs" / "incident-runbook.md"
+    md_path = Path(__file__).resolve().parents[1] / "fixtures" / "docs" / "incident-runbook.md"
     doc = load_document(md_path)
 
     assert doc.source == "incident-runbook.md"
@@ -19,7 +19,7 @@ def test_load_markdown_preserves_frontmatter_and_pages() -> None:
 
 
 def test_load_pdf_preserves_exact_page_numbers() -> None:
-    pdf_path = Path(__file__).resolve().parents[2] / "data" / "docs" / "k8s-architecture-guide.pdf"
+    pdf_path = Path(__file__).resolve().parents[1] / "fixtures" / "docs" / "k8s-architecture-guide.pdf"
     doc = load_document(pdf_path)
 
     assert doc.source == "k8s-architecture-guide.pdf"
@@ -31,7 +31,7 @@ def test_load_pdf_preserves_exact_page_numbers() -> None:
 
 
 def test_chunker_creates_overlapping_chunks_with_provenance() -> None:
-    md_path = Path(__file__).resolve().parents[2] / "data" / "docs" / "postgres-pgvector-sop.md"
+    md_path = Path(__file__).resolve().parents[1] / "fixtures" / "docs" / "postgres-pgvector-sop.md"
     doc = load_document(md_path)
     chunks = chunk_loaded_document(doc, chunk_size=260, chunk_overlap=60)
 

@@ -38,7 +38,7 @@ async def test_hybrid_retriever_metadata_prefilter_and_abstention() -> None:
     llm = DeterministicMockProvider(embedding_dimension=settings.embedding_dimension)
     pipeline = IngestionPipeline(doc_repo=doc_repo, llm=llm, settings=settings)
 
-    docs_dir = Path(__file__).resolve().parents[2] / "data" / "docs"
+    docs_dir = Path(__file__).resolve().parents[1] / "fixtures" / "docs"
     await pipeline.ingest_directory(docs_dir)
 
     retriever = HybridRetriever(
