@@ -889,3 +889,150 @@ class PostgresOpsRepository:
             )
             rows = await cur.fetchall()
         return [self._serialize(r) for r in rows]
+
+
+# -----------------------------------------------------------------------------
+# Multi-Turn Chat Session Repositories
+# -----------------------------------------------------------------------------
+class SessionRepository(Protocol):
+    async def get_history(self, session_id: str, *, limit: int = 8) -> list[dict[str, Any]]: ...
+
+    async def append_turn(
+        self,
+        session_id: str,
+        *,
+        user_query: str,
+        assistant_answer: str,
+        route: str = "rag",
+    ) -> None: ...
+
+    async def clear_session(self, session_id: str) -> int: ...
+
+    async def list_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]: ...
+
+
+class InMemorySessionRepository:
+    """In-memory multi-turn conversation store keyed by session_id."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, list[dict[str, Any]]] = {}
+
+    async def get_history(self, session_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        msgs = self._sessions.get(session_id, [])
+        return deepcopy(msgs[-limit:])
+
+    async def append_turn(
+        self,
+        session_id: str,
+        *,
+        user_query: str,
+        assistant_answer: str,
+        route: str = "rag",
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        history = self._sessions.setdefault(session_id, [])
+        history.append({"role": "user", "content": user_query, "route": route, "created_at": now})
+        history.append(
+            {"role": "assistant", "content": assistant_answer, "route": route, "created_at": now}
+        )
+
+    async def clear_session(self, session_id: str) -> int:
+        removed = len(self._sessions.pop(session_id, []))
+        return removed
+
+    async def list_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        summaries: list[dict[str, Any]] = []
+        for sid, msgs in self._sessions.items():
+            if not msgs:
+                continue
+            summaries.append(
+                {
+                    "session_id": sid,
+                    "message_count": len(msgs),
+                    "last_updated": msgs[-1]["created_at"],
+                }
+            )
+        summaries.sort(key=lambda s: s["last_updated"], reverse=True)
+        return summaries[:limit]
+
+
+class PostgresSessionRepository:
+    """PostgreSQL multi-turn conversation store backed by chat_messages."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+
+    async def get_history(self, session_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        async with self.db.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT role, content, route, created_at
+                FROM (
+                    SELECT message_id, role, content, route, created_at
+                    FROM chat_messages
+                    WHERE session_id = %s
+                    ORDER BY message_id DESC
+                    LIMIT %s
+                ) sub
+                ORDER BY message_id ASC
+                """,
+                (session_id, limit),
+            )
+            rows = await cur.fetchall()
+        return [
+            {
+                "role": r["role"],
+                "content": r["content"],
+                "route": r["route"],
+                "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+            }
+            for r in rows
+        ]
+
+    async def append_turn(
+        self,
+        session_id: str,
+        *,
+        user_query: str,
+        assistant_answer: str,
+        route: str = "rag",
+    ) -> None:
+        async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO chat_messages (session_id, role, content, route)
+                VALUES (%s, 'user', %s, %s), (%s, 'assistant', %s, %s)
+                """,
+                (session_id, user_query, route, session_id, assistant_answer, route),
+            )
+
+    async def clear_session(self, session_id: str) -> int:
+        async with self.db.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM chat_messages WHERE session_id = %s RETURNING message_id",
+                (session_id,),
+            )
+            rows = await cur.fetchall()
+        return len(rows)
+
+    async def list_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        async with self.db.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT session_id, COUNT(*) AS message_count, MAX(created_at) AS last_updated
+                FROM chat_messages
+                GROUP BY session_id
+                ORDER BY MAX(created_at) DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cur.fetchall()
+        return [
+            {
+                "session_id": r["session_id"],
+                "message_count": int(r["message_count"]),
+                "last_updated": r["last_updated"].isoformat() if r["last_updated"] else None,
+            }
+            for r in rows
+        ]

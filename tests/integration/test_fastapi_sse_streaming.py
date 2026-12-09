@@ -35,6 +35,7 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     r1 = await async_client.post(
         "/api/v1/chat",
         json={
+            "session_id": "cache-user-1",
             "query": "How do we mitigate payments-api pgpool saturation?",
             "metadata_filters": {"service": "payments-api"},
         },
@@ -46,10 +47,11 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     assert d1["telemetry"]["cache_hit"] == "none"
     assert any(c["tag"] == "[incident-runbook.md:1]" for c in d1["citations"])
 
-    # Second identical query hits Redis exact cache
+    # Second identical query from a new session hits Redis exact cache
     r2 = await async_client.post(
         "/api/v1/chat",
         json={
+            "session_id": "cache-user-2",
             "query": "How do we mitigate payments-api pgpool saturation?",
             "metadata_filters": {"service": "payments-api"},
         },
@@ -61,7 +63,10 @@ async def test_health_documents_and_cached_chat_flow(async_client: httpx.AsyncCl
     # Out-of-domain query abstains cleanly
     r_ood = await async_client.post(
         "/api/v1/chat",
-        json={"query": "What is the office cafeteria vegan pizza menu?"},
+        json={
+            "session_id": "ood-user",
+            "query": "What is the office cafeteria vegan pizza menu?",
+        },
     )
     assert r_ood.status_code == 200
     assert r_ood.json()["abstained"] is True
@@ -99,4 +104,60 @@ async def test_sse_streaming_hybrid_and_mutating_verification_events(
     tel = await async_client.get("/api/v1/telemetry")
     assert tel.status_code == 200
     assert tel.json()["total_requests"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_session_history_and_followup_rewriting(
+    async_client: httpx.AsyncClient,
+) -> None:
+    sid = "sess-multi-test"
+
+    # Turn 1: initial question about payments-api pgpool saturation
+    t1 = await async_client.post(
+        "/api/v1/chat",
+        json={
+            "session_id": sid,
+            "query": "How do we mitigate payments-api pgpool saturation?",
+        },
+    )
+    assert t1.status_code == 200
+    assert t1.json()["abstained"] is False
+
+    # Turn 2: pronoun follow-up without repeating "payments-api" or "pgpool"
+    t2_stream = await async_client.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": sid,
+            "query": "What should we verify before raising its connections?",
+        },
+    )
+    assert t2_stream.status_code == 200
+    events = _parse_sse_events(t2_stream.text)
+    step_nodes = [p["data"].get("node") for n, p in events if n == "step"]
+    assert "rewrite_query" in step_nodes
+    rewrite_details = [
+        p["data"].get("detail", "")
+        for n, p in events
+        if n == "step" and p["data"].get("node") == "rewrite_query"
+    ]
+    assert "payments-api" in rewrite_details[0].lower()
+
+    cits = [p["data"]["citations"] for n, p in events if n == "citations"][0]
+    assert any(c["tag"] == "[incident-runbook.md:1]" for c in cits)
+
+    # Session history contains 2 user + 2 assistant messages
+    hist = await async_client.get(f"/api/v1/sessions/{sid}/history")
+    assert hist.status_code == 200
+    assert hist.json()["count"] == 4
+    assert [m["role"] for m in hist.json()["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+
+    # Deleting session resets conversation cleanly
+    cleared = await async_client.delete(f"/api/v1/sessions/{sid}")
+    assert cleared.status_code == 200
+    assert cleared.json()["deleted_messages"] == 4
 

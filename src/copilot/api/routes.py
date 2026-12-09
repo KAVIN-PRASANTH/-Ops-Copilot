@@ -113,15 +113,36 @@ def create_api_router() -> APIRouter:
         c = _get_container(request)
         return c.telemetry.summary()
 
+    @router.get("/api/v1/sessions")
+    async def list_sessions(request: Request, limit: int = 20) -> dict[str, Any]:
+        c = _get_container(request)
+        sessions = await c.session_repo.list_sessions(limit=limit)
+        return {"count": len(sessions), "sessions": sessions}
+
+    @router.get("/api/v1/sessions/{session_id}/history")
+    async def get_session_history(
+        session_id: str, request: Request, limit: int = 20
+    ) -> dict[str, Any]:
+        c = _get_container(request)
+        messages = await c.session_repo.get_history(session_id, limit=limit)
+        return {"session_id": session_id, "count": len(messages), "messages": messages}
+
+    @router.delete("/api/v1/sessions/{session_id}")
+    async def clear_session_history(session_id: str, request: Request) -> dict[str, Any]:
+        c = _get_container(request)
+        deleted = await c.session_repo.clear_session(session_id)
+        return {"session_id": session_id, "deleted_messages": deleted}
+
     @router.post("/api/v1/chat", response_model=ChatResponse)
     async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
         c = _get_container(request)
         t_start = time.perf_counter()
         request_id = f"req-{uuid.uuid4().hex[:12]}"
+        chat_history = await c.session_repo.get_history(payload.session_id)
 
         cache_emb_tokens = 0
         cache_ms = 0.0
-        if payload.use_cache:
+        if payload.use_cache and not chat_history:
             lookup = await c.cache.lookup(
                 query=payload.query,
                 metadata_filters=payload.metadata_filters,
@@ -143,6 +164,12 @@ def create_api_router() -> APIRouter:
                     cache_ms=cache_ms,
                     total_ms=total_ms,
                 )
+                await c.session_repo.append_turn(
+                    payload.session_id,
+                    user_query=payload.query,
+                    assistant_answer=lookup.response.answer,
+                    route=lookup.response.route,
+                )
                 return ChatResponse(
                     request_id=request_id,
                     session_id=payload.session_id,
@@ -160,6 +187,7 @@ def create_api_router() -> APIRouter:
             request_id=request_id,
             session_id=payload.session_id,
             query=payload.query,
+            chat_history=chat_history,
             metadata_filters=payload.metadata_filters,
             top_k=payload.top_k,
         )
@@ -197,7 +225,13 @@ def create_api_router() -> APIRouter:
             steps=final_state.get("steps", []),
             telemetry=telemetry,
         )
-        if payload.use_cache:
+        await c.session_repo.append_turn(
+            payload.session_id,
+            user_query=payload.query,
+            assistant_answer=response.answer,
+            route=response.route,
+        )
+        if payload.use_cache and not chat_history:
             await c.cache.store(
                 query=payload.query,
                 metadata_filters=payload.metadata_filters,
@@ -218,7 +252,8 @@ def create_api_router() -> APIRouter:
             cache_ms = 0.0
 
             try:
-                if payload.use_cache:
+                chat_history = await c.session_repo.get_history(payload.session_id)
+                if payload.use_cache and not chat_history:
                     yield SSEEvent(
                         event="step",
                         data={"node": "cache_lookup", "message": "Checking Redis exact & semantic cache"},
@@ -247,6 +282,12 @@ def create_api_router() -> APIRouter:
                             event="citations",
                             data={"citations": [cit.model_dump() for cit in cached.citations]},
                         ).encode()
+                        await c.session_repo.append_turn(
+                            payload.session_id,
+                            user_query=payload.query,
+                            assistant_answer=cached.answer,
+                            route=cached.route,
+                        )
                         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                         metrics = c.telemetry.build_metrics(
                             request_id=request_id,
@@ -292,6 +333,7 @@ def create_api_router() -> APIRouter:
                     request_id=request_id,
                     session_id=payload.session_id,
                     query=payload.query,
+                    chat_history=chat_history,
                     metadata_filters=payload.metadata_filters,
                     top_k=payload.top_k,
                     defer_llm_generation=c.settings.is_live_llm,
@@ -397,7 +439,13 @@ def create_api_router() -> APIRouter:
                     llm_ms=accumulated.get("llm_ms", 0.0),
                     total_ms=total_ms,
                 )
-                if payload.use_cache:
+                await c.session_repo.append_turn(
+                    payload.session_id,
+                    user_query=payload.query,
+                    assistant_answer=answer,
+                    route=accumulated.get("route", "rag"),
+                )
+                if payload.use_cache and not chat_history:
                     await c.cache.store(
                         query=payload.query,
                         metadata_filters=payload.metadata_filters,

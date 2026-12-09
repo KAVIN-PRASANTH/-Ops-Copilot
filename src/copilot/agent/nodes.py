@@ -167,8 +167,16 @@ def build_rag_synthesis_messages(
     chunks: list[DocumentChunk],
     tool_calls: list[MCPToolCallResult],
     verifications: list,
+    chat_history: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     """Construct strict grounding prompt enforcing [source:page] inline citations."""
+    history_lines: list[str] = []
+    if chat_history:
+        for msg in chat_history[-6:]:
+            role_label = "User" if msg.get("role") == "user" else "Assistant"
+            history_lines.append(f"{role_label}: {str(msg.get('content', ''))[:400]}")
+    history_block = "\n".join(history_lines)
+
     evidence_lines = [
         f"[{c.source}:{c.page}] ({c.section})\n{c.content}" for c in chunks
     ]
@@ -199,7 +207,9 @@ def build_rag_synthesis_messages(
         "5. When reporting operational database actions, summarize tool outputs and post-action "
         "SQL state-verification results accurately."
     )
+    history_section = f"CONVERSATION HISTORY:\n{history_block}\n\n" if history_block else ""
     user_prompt = (
+        f"{history_section}"
         f"EVIDENCE:\n{evidence_block}\n\n"
         f"TOOLS:\n{tools_block}\n\n"
         f"QUESTION:\n{query}"
@@ -228,9 +238,61 @@ class AgentNodes:
         self.mcp_client = mcp_client
         self.ops_repo = ops_repo
 
+    async def rewrite_query(self, state: AgentState) -> AgentState:
+        """Rewrite context-dependent follow-up queries into standalone search queries."""
+        raw_query = state["query"]
+        history = state.get("chat_history") or []
+        steps = list(state.get("steps", []))
+
+        if not history:
+            steps.append("rewrite_query -> standalone (no prior history)")
+            return {"effective_query": raw_query, "steps": steps}
+
+        rewritten = raw_query
+        if self.settings.is_live_llm:
+            history_text = "\n".join(
+                f"{m.get('role', 'user')}: {str(m.get('content', ''))[:350]}"
+                for m in history[-6:]
+            )
+            rewrite_prompt = (
+                "Rewrite the user's latest follow-up question into a single clear, self-contained "
+                "question using the conversation history to resolve pronouns ('he', 'his', 'it', 'that', "
+                "'those', 'the first one', etc.). Keep any operational IDs or service names intact. "
+                "If the latest question is already self-contained, return it unchanged. "
+                "Return ONLY the rewritten question text.\n\n"
+                f"History:\n{history_text}\n\nLatest question: {raw_query}"
+            )
+            try:
+                resp = await self.llm.generate(
+                    [
+                        {"role": "system", "content": "You rewrite follow-up questions cleanly."},
+                        {"role": "user", "content": rewrite_prompt},
+                    ],
+                    temperature=0.0,
+                    max_tokens=120,
+                )
+                candidate = resp.text.strip().strip('"').strip("'")
+                if candidate and len(candidate) <= 500:
+                    rewritten = candidate
+            except Exception:
+                rewritten = raw_query
+        else:
+            # Deterministic offline pronoun resolver for mock CI/tests
+            if re.search(
+                r"\b(he|him|his|she|her|it|its|they|their|that|this|those|above|them)\b",
+                raw_query,
+                flags=re.IGNORECASE,
+            ):
+                prior_users = [m["content"] for m in history if m.get("role") == "user"]
+                if prior_users:
+                    rewritten = f"{raw_query} (context: {prior_users[-1]})"
+
+        steps.append(f"rewrite_query -> {rewritten!r}")
+        return {"effective_query": rewritten, "steps": steps}
+
     async def route_query(self, state: AgentState) -> AgentState:
         """Dynamically classify query route (`rag`, `mcp_ops`, `hybrid`) and plan MCP tool calls."""
-        query = state["query"]
+        query = state.get("effective_query") or state["query"]
         step_count = state.get("step_count", 0) + 1
         steps = list(state.get("steps", []))
 
@@ -292,7 +354,7 @@ class AgentNodes:
         steps = list(state.get("steps", []))
 
         output = await self.retriever.retrieve(
-            state["query"],
+            state.get("effective_query") or state["query"],
             metadata_filters=state.get("metadata_filters") or None,
             top_k=state.get("top_k") or self.settings.rerank_top_k,
         )
@@ -455,10 +517,11 @@ class AgentNodes:
             }
 
         messages = build_rag_synthesis_messages(
-            query=state["query"],
+            query=state.get("effective_query") or state["query"],
             chunks=chunks,
             tool_calls=tool_calls,
             verifications=verifications,
+            chat_history=state.get("chat_history") or [],
         )
         if state.get("defer_llm_generation", False):
             steps.append("synthesize_answer -> prepared messages for live token streaming")

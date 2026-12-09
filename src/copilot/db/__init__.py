@@ -6,9 +6,12 @@ from copilot.db.repositories import (
     DocumentRepository,
     InMemoryDocumentRepository,
     InMemoryOpsRepository,
+    InMemorySessionRepository,
     OpsRepository,
     PostgresDocumentRepository,
     PostgresOpsRepository,
+    PostgresSessionRepository,
+    SessionRepository,
 )
 
 __all__ = [
@@ -16,9 +19,12 @@ __all__ = [
     "DocumentRepository",
     "InMemoryDocumentRepository",
     "InMemoryOpsRepository",
+    "InMemorySessionRepository",
     "OpsRepository",
     "PostgresDocumentRepository",
     "PostgresOpsRepository",
+    "PostgresSessionRepository",
+    "SessionRepository",
     "bootstrap_postgres_schema",
 ]
 

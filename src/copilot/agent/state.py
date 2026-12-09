@@ -16,6 +16,8 @@ class AgentState(TypedDict, total=False):
     request_id: str
     session_id: str
     query: str
+    effective_query: str
+    chat_history: list[dict[str, str]]
     metadata_filters: dict[str, Any]
     top_k: int
     max_steps: int

@@ -18,9 +18,12 @@ from copilot.db.repositories import (
     DocumentRepository,
     InMemoryDocumentRepository,
     InMemoryOpsRepository,
+    InMemorySessionRepository,
     OpsRepository,
     PostgresDocumentRepository,
     PostgresOpsRepository,
+    PostgresSessionRepository,
+    SessionRepository,
 )
 from copilot.ingestion.pipeline import IngestionPipeline
 from copilot.mcp_server.client import StreamableHTTPMCPClient
@@ -42,6 +45,7 @@ class AppContainer:
     redis_client: aioredis.Redis | None
     doc_repo: DocumentRepository
     ops_repo: OpsRepository
+    session_repo: SessionRepository
     llm: LLMProvider
     reranker: CrossEncoderReranker
     ingestion: IngestionPipeline
@@ -85,14 +89,17 @@ def build_container(
     db_manager: DatabaseManager | None = None
     doc_repo: DocumentRepository
     ops_repo: OpsRepository
+    session_repo: SessionRepository
 
     if settings.database_backend == "postgres":
         db_manager = DatabaseManager(settings.database_url)
         doc_repo = PostgresDocumentRepository(db_manager)
         ops_repo = PostgresOpsRepository(db_manager)
+        session_repo = PostgresSessionRepository(db_manager)
     else:
         doc_repo = InMemoryDocumentRepository()
         ops_repo = InMemoryOpsRepository()
+        session_repo = InMemorySessionRepository()
 
     if redis_client is None and settings.redis_enabled:
         redis_client = aioredis.from_url(
@@ -137,6 +144,7 @@ def build_container(
         redis_client=redis_client,
         doc_repo=doc_repo,
         ops_repo=ops_repo,
+        session_repo=session_repo,
         llm=llm,
         reranker=reranker,
         ingestion=ingestion,

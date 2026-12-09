@@ -76,6 +76,7 @@ def build_copilot_graph(nodes: AgentNodes):
     """Compile the stateful LangGraph workflow."""
     builder = StateGraph(AgentState)
 
+    builder.add_node("rewrite_query", nodes.rewrite_query)
     builder.add_node("route_query", nodes.route_query)
     builder.add_node("retrieve_rag", nodes.retrieve_rag)
     builder.add_node("execute_mcp_tools", nodes.execute_mcp_tools)
@@ -83,7 +84,8 @@ def build_copilot_graph(nodes: AgentNodes):
     builder.add_node("synthesize_answer", nodes.synthesize_answer)
     builder.add_node("citation_guardrail", nodes.citation_guardrail)
 
-    builder.add_edge(START, "route_query")
+    builder.add_edge(START, "rewrite_query")
+    builder.add_edge("rewrite_query", "route_query")
     builder.add_conditional_edges(
         "route_query",
         _route_after_classifier,
@@ -152,6 +154,7 @@ class CopilotAgentRunner:
         request_id: str,
         session_id: str,
         query: str,
+        chat_history: list[dict[str, str]] | None = None,
         metadata_filters: dict[str, Any] | None = None,
         top_k: int | None = None,
         defer_llm_generation: bool = False,
@@ -160,6 +163,8 @@ class CopilotAgentRunner:
             "request_id": request_id,
             "session_id": session_id,
             "query": query,
+            "effective_query": query,
+            "chat_history": chat_history or [],
             "metadata_filters": metadata_filters or {},
             "top_k": top_k or self.settings.rerank_top_k,
             "max_steps": self.settings.agent_max_steps,
@@ -191,6 +196,7 @@ class CopilotAgentRunner:
         request_id: str,
         session_id: str,
         query: str,
+        chat_history: list[dict[str, str]] | None = None,
         metadata_filters: dict[str, Any] | None = None,
         top_k: int | None = None,
     ) -> AgentState:
@@ -198,6 +204,7 @@ class CopilotAgentRunner:
             request_id=request_id,
             session_id=session_id,
             query=query,
+            chat_history=chat_history,
             metadata_filters=metadata_filters,
             top_k=top_k,
         )
@@ -209,6 +216,7 @@ class CopilotAgentRunner:
         request_id: str,
         session_id: str,
         query: str,
+        chat_history: list[dict[str, str]] | None = None,
         metadata_filters: dict[str, Any] | None = None,
         top_k: int | None = None,
         defer_llm_generation: bool = False,
@@ -218,6 +226,7 @@ class CopilotAgentRunner:
             request_id=request_id,
             session_id=session_id,
             query=query,
+            chat_history=chat_history,
             metadata_filters=metadata_filters,
             top_k=top_k,
             defer_llm_generation=defer_llm_generation,

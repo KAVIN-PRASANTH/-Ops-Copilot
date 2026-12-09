@@ -97,6 +97,18 @@ CREATE TABLE IF NOT EXISTS ops_audit_log (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id SERIAL PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    route TEXT NOT NULL DEFAULT 'rag',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
+    ON chat_messages (session_id, message_id DESC);
+
 -- -----------------------------------------------------------------------------
 -- 3. Idempotent Initial Operational Seed Data
 -- -----------------------------------------------------------------------------

@@ -39,8 +39,12 @@
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 10px; padding: 1rem; margin-bottom: 1rem;
     }
+    .card-header {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;
+    }
     .card h2 { margin: 0 0 0.75rem; font-size: 0.95rem; color: var(--accent); }
-    textarea, input, select {
+    .card-header h2 { margin: 0; }
+    textarea, input {
       width: 100%; background: #0f172a; color: var(--text);
       border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem; font-size: 0.9rem;
     }
@@ -50,13 +54,29 @@
       padding: 0.55rem 0.95rem; font-weight: 600; cursor: pointer; font-size: 0.85rem;
     }
     button.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
-    .answer {
-      white-space: pre-wrap; background: #0f172a; border: 1px solid var(--border);
-      border-radius: 8px; padding: 0.85rem; min-height: 110px; font-size: 0.92rem;
+    .chat-thread {
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      padding: 0.75rem; min-height: 220px; max-height: 420px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 0.75rem;
+    }
+    .msg {
+      padding: 0.65rem 0.85rem; border-radius: 8px; white-space: pre-wrap; font-size: 0.9rem;
+      max-width: 92%;
+    }
+    .msg.user {
+      align-self: flex-end; background: #1e3a5f; border: 1px solid #2563eb55;
+    }
+    .msg.assistant {
+      align-self: flex-start; background: #111827; border: 1px solid var(--border);
+      width: 100%; max-width: 100%;
+    }
+    .msg-role {
+      font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted); margin-bottom: 0.25rem;
     }
     .log-list {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem;
-      max-height: 260px; overflow-y: auto; background: #0f172a; padding: 0.65rem;
+      max-height: 240px; overflow-y: auto; background: #0f172a; padding: 0.65rem;
       border-radius: 6px; border: 1px solid var(--border);
     }
     .pill-ok { color: var(--ok); }
@@ -69,27 +89,31 @@
 <body>
   <header>
     <h1>Enterprise Knowledge &amp; Ops Copilot</h1>
-    <div class="row" style="margin:0">
+    <div class="row" style="margin:0; align-items:center;">
       <span id="healthBadge" class="badge">Checking health...</span>
-      <span class="badge">Hybrid RAG (pgvector HNSW + BM25 + RRF)</span>
-      <span class="badge">LangGraph + POST /mcp</span>
+      <span id="sessionBadge" class="badge">Session: ...</span>
+      <button class="secondary" onclick="startNewSession()" style="padding:0.3rem 0.7rem; font-size:0.75rem;">New Chat</button>
     </div>
   </header>
 
   <main>
     <section>
       <div class="card">
-        <h2>Ask Copilot (SSE Step + Token Stream)</h2>
-        <textarea id="queryInput" rows="3" placeholder="Ask about runbooks, service health, or mutate incident state..."></textarea>
+        <div class="card-header">
+          <h2>Multi-Turn Conversation</h2>
+          <span class="badge">Remembers context in this session</span>
+        </div>
+
+        <div id="chatThread" class="chat-thread">
+          <div style="color: var(--muted); font-size: 0.88rem;">Start asking questions—follow-ups in this session automatically keep context.</div>
+        </div>
+
+        <textarea id="queryInput" rows="2" placeholder="Ask a question or follow up (Enter to send, Shift+Enter for new line)..."></textarea>
         <div class="row">
           <input id="filterService" placeholder="Optional metadata filter service (e.g. payments-api)" style="flex:1" />
-          <button onclick="sendStream()">Stream Query</button>
+          <button id="sendBtn" onclick="sendStream()">Send</button>
         </div>
-      </div>
 
-      <div class="card">
-        <h2>Grounded Answer</h2>
-        <div id="answerBox" class="answer">Submit a query to observe live SSE token streaming...</div>
         <div id="citationsBox" style="margin-top:0.75rem;"></div>
       </div>
 
@@ -113,6 +137,58 @@
   </main>
 
   <script>
+    function getOrCreateSessionId() {
+      let sid = localStorage.getItem('copilot_session_id');
+      if (!sid) {
+        sid = 'sess-' + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem('copilot_session_id', sid);
+      }
+      document.getElementById('sessionBadge').textContent = `Session: ${sid}`;
+      return sid;
+    }
+
+    function appendMessageBubble(role, text) {
+      const thread = document.getElementById('chatThread');
+      if (thread.children.length === 1 && thread.children[0].dataset.empty === undefined && !thread.children[0].classList.contains('msg')) {
+        thread.innerHTML = '';
+      }
+      const wrapper = document.createElement('div');
+      wrapper.className = `msg ${role}`;
+      const label = document.createElement('div');
+      label.className = 'msg-role';
+      label.textContent = role === 'user' ? 'You' : 'Copilot';
+      const body = document.createElement('div');
+      body.textContent = text;
+      wrapper.appendChild(label);
+      wrapper.appendChild(body);
+      thread.appendChild(wrapper);
+      thread.scrollTop = thread.scrollHeight;
+      return body;
+    }
+
+    async function loadSessionHistory() {
+      const sid = getOrCreateSessionId();
+      const r = await fetch(`/api/v1/sessions/${encodeURIComponent(sid)}/history`);
+      const d = await r.json();
+      const thread = document.getElementById('chatThread');
+      if (d.messages && d.messages.length > 0) {
+        thread.innerHTML = '';
+        for (const m of d.messages) {
+          appendMessageBubble(m.role, m.content);
+        }
+      }
+    }
+
+    async function startNewSession() {
+      const sid = 'sess-' + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem('copilot_session_id', sid);
+      document.getElementById('sessionBadge').textContent = `Session: ${sid}`;
+      document.getElementById('chatThread').innerHTML =
+        '<div style="color: var(--muted); font-size: 0.88rem;">Started a new session—ask your first question.</div>';
+      document.getElementById('citationsBox').innerHTML = '';
+      document.getElementById('traceLog').textContent = 'Waiting for query...';
+    }
+
     async function refreshHealth() {
       const r = await fetch('/health');
       const d = await r.json();
@@ -130,75 +206,95 @@
     }
 
     async function sendStream() {
-      const query = document.getElementById('queryInput').value.trim();
+      const inputEl = document.getElementById('queryInput');
+      const query = inputEl.value.trim();
       const svc = document.getElementById('filterService').value.trim();
       if (!query) return;
 
-      const answerBox = document.getElementById('answerBox');
+      const session_id = getOrCreateSessionId();
       const citationsBox = document.getElementById('citationsBox');
       const traceLog = document.getElementById('traceLog');
       const telemetryBox = document.getElementById('telemetryBox');
-      answerBox.textContent = '';
+      const sendBtn = document.getElementById('sendBtn');
+
+      inputEl.value = '';
+      sendBtn.disabled = true;
       citationsBox.innerHTML = '';
       traceLog.innerHTML = '';
       telemetryBox.textContent = 'Running...';
 
-      const metadata_filters = svc ? { service: svc } : {};
-      const resp = await fetch('/api/v1/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, metadata_filters, use_cache: true })
-      });
+      appendMessageBubble('user', query);
+      const assistantBody = appendMessageBubble('assistant', '');
 
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      try {
+        const metadata_filters = svc ? { service: svc } : {};
+        const resp = await fetch('/api/v1/chat/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, session_id, metadata_filters, use_cache: true })
+        });
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const frames = buffer.split('\n\n');
-        buffer = frames.pop() || '';
-        for (const frame of frames) {
-          const lines = frame.split('\n');
-          let evt = 'message';
-          let dataStr = '';
-          for (const line of lines) {
-            if (line.startsWith('event:')) evt = line.slice(6).trim();
-            if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-          }
-          if (!dataStr) continue;
-          const payload = JSON.parse(dataStr);
-          if (evt === 'token') {
-            answerBox.textContent += payload.data.token;
-          } else if (evt === 'replace') {
-            answerBox.textContent = payload.data.answer;
-          } else if (evt === 'step') {
-            traceLog.innerHTML += `<div>[STEP] ${payload.data.node}: ${JSON.stringify(payload.data)}</div>`;
-          } else if (evt === 'retrieval') {
-            traceLog.innerHTML += `<div class="pill-ok">[RAG] confident=${payload.data.confident} top=${payload.data.top_score} chunks=${payload.data.chunks.map(c=>c.tag).join(', ')}</div>`;
-          } else if (evt === 'tool_call') {
-            traceLog.innerHTML += `<div class="pill-warn">[MCP] ${payload.data.tool_name} success=${payload.data.success}</div>`;
-          } else if (evt === 'verification') {
-            const cls = payload.data.passed ? 'pill-ok' : 'pill-err';
-            traceLog.innerHTML += `<div class="${cls}">[SQL-VERIFY] passed=${payload.data.passed}: ${payload.data.assertion_message}</div>`;
-          } else if (evt === 'citations') {
-            citationsBox.innerHTML = payload.data.citations.map(c =>
-              `<div class="cit-item"><b>${c.tag}</b> (${c.section}, score=${c.rerank_score}): ${c.snippet}...</div>`
-            ).join('');
-          } else if (evt === 'telemetry') {
-            telemetryBox.textContent = JSON.stringify(payload.data, null, 2);
-          } else if (evt === 'done') {
-            refreshOps();
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let evt = 'message';
+            let dataStr = '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) evt = line.slice(6).trim();
+              if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            const payload = JSON.parse(dataStr);
+            if (evt === 'token') {
+              assistantBody.textContent += payload.data.token;
+              const thread = document.getElementById('chatThread');
+              thread.scrollTop = thread.scrollHeight;
+            } else if (evt === 'replace') {
+              assistantBody.textContent = payload.data.answer;
+            } else if (evt === 'step') {
+              traceLog.innerHTML += `<div>[STEP] ${payload.data.node}: ${JSON.stringify(payload.data)}</div>`;
+            } else if (evt === 'retrieval') {
+              traceLog.innerHTML += `<div class="pill-ok">[RAG] confident=${payload.data.confident} top=${payload.data.top_score} chunks=${payload.data.chunks.map(c=>c.tag).join(', ')}</div>`;
+            } else if (evt === 'tool_call') {
+              traceLog.innerHTML += `<div class="pill-warn">[MCP] ${payload.data.tool_name} success=${payload.data.success}</div>`;
+            } else if (evt === 'verification') {
+              const cls = payload.data.passed ? 'pill-ok' : 'pill-err';
+              traceLog.innerHTML += `<div class="${cls}">[SQL-VERIFY] passed=${payload.data.passed}: ${payload.data.assertion_message}</div>`;
+            } else if (evt === 'citations') {
+              citationsBox.innerHTML = payload.data.citations.map(c =>
+                `<div class="cit-item"><b>${c.tag}</b> (${c.section}, score=${c.rerank_score}): ${c.snippet}...</div>`
+              ).join('');
+            } else if (evt === 'telemetry') {
+              telemetryBox.textContent = JSON.stringify(payload.data, null, 2);
+            } else if (evt === 'done') {
+              refreshOps();
+            }
           }
         }
+      } finally {
+        sendBtn.disabled = false;
       }
     }
 
+    document.getElementById('queryInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendStream();
+      }
+    });
+
     refreshHealth();
     refreshOps();
+    loadSessionHistory();
   </script>
 </body>
 </html>
-
