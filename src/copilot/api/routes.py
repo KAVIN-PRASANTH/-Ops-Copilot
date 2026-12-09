@@ -418,8 +418,9 @@ def create_api_router() -> APIRouter:
                             accumulated["prompt_tokens"] = delta_tok.prompt_tokens
                             accumulated["completion_tokens"] = delta_tok.completion_tokens
                     accumulated["llm_ms"] = round((time.perf_counter() - t_llm) * 1000.0, 2)
+                    raw_streamed = "".join(streamed_parts)
                     answer, citations, abstained = validate_and_extract_citations(
-                        answer="".join(streamed_parts),
+                        answer=raw_streamed,
                         retrieved_chunks=accumulated.get("retrieved_chunks", []),
                         route=accumulated.get("route", "rag"),
                         retrieval_confident=accumulated.get("retrieval_confident", False),
@@ -427,7 +428,7 @@ def create_api_router() -> APIRouter:
                             tc.success for tc in accumulated.get("tool_calls", [])
                         ),
                     )
-                    if abstained:
+                    if abstained or answer != raw_streamed:
                         yield SSEEvent(event="replace", data={"answer": answer}).encode()
                 else:
                     words = answer.split(" ")

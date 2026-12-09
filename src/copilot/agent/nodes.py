@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import date
 from typing import Any, Literal
 
 from copilot.agent.state import AgentState
@@ -46,34 +47,73 @@ def _extract_department(query: str) -> str | None:
 
 
 def _extract_leave_type(query: str) -> str | None:
-    lower = query.lower()
-    if "wfh" in lower or "work from home" in lower or "remote" in lower:
+    cleaned = re.sub(r"\[[^\]]+\]", " ", query).lower()
+    if any(
+        kw in cleaned
+        for kw in ("sick", "not feeling well", "unwell", "fever", "ill", "medical")
+    ):
+        return "sick"
+    if re.search(r"\b(wfh|work from home|remote)\b", cleaned):
         return "wfh"
     for lt in _KNOWN_LEAVE_TYPES:
-        if lt in lower:
+        if re.search(rf"\b{lt}\b", cleaned):
             return lt
     return None
 
 
 def _extract_employee(query: str) -> tuple[str | None, int | None]:
     lower = query.lower()
-    emp_id_match = _EMP_ID_RE.search(query)
-    if emp_id_match:
-        return None, int(emp_id_match.group(1))
     for key, (canon_name, emp_id) in _EMPLOYEE_NAME_TO_ID.items():
         if re.search(rf"\b{re.escape(key)}\b", lower):
             return canon_name, emp_id
+    emp_id_match = _EMP_ID_RE.search(query)
+    if emp_id_match:
+        return None, int(emp_id_match.group(1))
     return None, None
+
+
+def _infer_context_from_history(
+    query: str,
+    chat_history: list[dict[str, str]] | None,
+) -> tuple[str | None, int | None, str | None, str]:
+    """Recover active employee and leave type from recent turns when omitted in follow-ups."""
+    emp_name, emp_id = _extract_employee(query)
+    leave_type = _extract_leave_type(query)
+    reason_text = query.strip()
+
+    if chat_history:
+        recent = list(reversed(chat_history[-6:]))
+        # Prefer explicit user statements for leave_type & reason before assistant text
+        user_first = [m for m in recent if m.get("role") == "user"] + [
+            m for m in recent if m.get("role") != "user"
+        ]
+        for msg in recent:
+            content = str(msg.get("content", ""))
+            if emp_name is None and emp_id is None:
+                hist_name, hist_id = _extract_employee(content)
+                if hist_name or hist_id:
+                    emp_name, emp_id = hist_name, hist_id
+                    break
+        for msg in user_first:
+            content = str(msg.get("content", ""))
+            if leave_type is None:
+                hist_lt = _extract_leave_type(content)
+                if hist_lt:
+                    leave_type = hist_lt
+                    if msg.get("role") == "user" and len(content.strip()) > 3:
+                        reason_text = content.strip()
+                    break
+    return emp_name, emp_id, leave_type, reason_text
 
 
 def _heuristic_route_and_plan(
     query: str,
+    chat_history: list[dict[str, str]] | None = None,
 ) -> tuple[Literal["rag", "mcp_ops", "hybrid"], list[dict[str, Any]]]:
     """Deterministic query router & HR SQL tool planner (used in mock mode and as fallback)."""
     lower = query.lower()
     department = _extract_department(query)
-    leave_type = _extract_leave_type(query)
-    emp_name, emp_id = _extract_employee(query)
+    emp_name, emp_id, leave_type, reason_text = _infer_context_from_history(query, chat_history)
     req_match = _REQUEST_ID_RE.search(query)
     request_id = int(req_match.group(1) or req_match.group(2)) if req_match else None
     is_emp_id_only = bool(_EMP_ID_RE.search(query)) and "request" not in lower and "leave" not in lower
@@ -81,23 +121,24 @@ def _heuristic_route_and_plan(
     planned_tools: list[dict[str, Any]] = []
 
     # 1. Detect write/mutating HR operational intents
-    wants_create_leave = any(
-        kw in lower
-        for kw in ("create leave", "create a leave", "submit leave", "apply for leave", "request leave for")
-    ) or ("create" in lower and "leave request" in lower)
+    wants_create_leave = request_id is None and (
+        bool(re.search(r"\b(create|submit|apply)\b.{0,30}\b(leave|wfh)\b", lower))
+        or any(kw in lower for kw in ("apply it", "submit it", "request leave for"))
+    )
 
     if wants_create_leave:
         days_match = _DAYS_RE.search(query)
         date_match = _DATE_RE.search(query)
+        default_days = 1 if (leave_type == "sick" or "not feeling well" in reason_text.lower()) else 2
         planned_tools.append(
             {
                 "name": "create_leave_request",
                 "arguments": {
                     "employee_id": emp_id or 1,
                     "leave_type": leave_type or "annual",
-                    "days_requested": int(days_match.group(1)) if days_match else 2,
-                    "start_date": date_match.group(1) if date_match else "2026-12-20",
-                    "reason": query[:300],
+                    "days_requested": int(days_match.group(1)) if days_match else default_days,
+                    "start_date": date_match.group(1) if date_match else date.today().isoformat(),
+                    "reason": reason_text[:300],
                 },
             }
         )
@@ -213,7 +254,7 @@ def _heuristic_route_and_plan(
             "stipend",
             "probation",
         )
-    )
+    ) or (not has_write and any(kw in lower for kw in ("take leave", "not feeling well")))
 
     if planned_tools and wants_docs:
         return "hybrid", planned_tools
@@ -259,8 +300,10 @@ def build_rag_synthesis_messages(
     system_prompt = (
         "You are an Enterprise Knowledge & Ops Copilot.\n"
         "STRICT GROUNDING RULES:\n"
-        "1. Every factual claim derived from documentation MUST include an inline citation "
-        f"in the format [source:page] matching the provided evidence headers (example: {example_tag}).\n"
+        "1. Every factual claim derived from documentation MUST include an exact inline citation "
+        f"in brackets like {example_tag} matching the evidence headers above. "
+        "NEVER write the word 'source:' inside brackets (use [filename:page], NOT [source:filename:page]), "
+        "and NEVER attach document citations to live SQL database balances or fields.\n"
         "2. Recognize minor user spelling typos (e.g. 'anual' for 'annual', 'leav' for 'leave', or misspelled employee names) when the retrieved evidence matches.\n"
         "3. Never invent citations, numbers, or database state.\n"
         "4. Only reply with the exact phrase "
@@ -316,21 +359,23 @@ class AgentNodes:
                 for m in history[-6:]
             )
             rewrite_prompt = (
-                "Rewrite the user's latest follow-up question into a single clear, self-contained "
-                "question using the conversation history to resolve pronouns ('he', 'his', 'it', 'that', "
-                "'those', 'the first one', etc.). Keep any operational IDs or service names intact. "
-                "If the latest question is already self-contained, return it unchanged. "
-                "Return ONLY the rewritten question text.\n\n"
-                f"History:\n{history_text}\n\nLatest question: {raw_query}"
+                "Rewrite the user's latest message into a single clear, self-contained request using "
+                "CONVERSATION HISTORY. Resolve both 3rd-person pronouns ('he', 'his', 'it', 'that') AND "
+                "1st-person employee references ('I', 'my', 'me') or omitted leave type/reason if the "
+                "history identifies the employee name or reason (e.g. 'not feeling well' -> sick leave). "
+                "Keep any explicit IDs from the user message intact and NEVER invent employee IDs. "
+                "If the latest message is already completely standalone, return it unchanged. "
+                "Return ONLY the rewritten text.\n\n"
+                f"History:\n{history_text}\n\nLatest message: {raw_query}"
             )
             try:
                 resp = await self.llm.generate(
                     [
-                        {"role": "system", "content": "You rewrite follow-up questions cleanly."},
+                        {"role": "system", "content": "You rewrite follow-up messages cleanly."},
                         {"role": "user", "content": rewrite_prompt},
                     ],
                     temperature=0.0,
-                    max_tokens=120,
+                    max_tokens=140,
                 )
                 candidate = resp.text.strip().strip('"').strip("'")
                 if candidate and len(candidate) <= 500:
@@ -338,15 +383,17 @@ class AgentNodes:
             except Exception:
                 rewritten = raw_query
         else:
-            # Deterministic offline pronoun resolver for mock CI/tests
+            # Deterministic offline pronoun & 1st-person context resolver for mock CI/tests
             if re.search(
-                r"\b(he|him|his|she|her|it|its|they|their|that|this|those|above|them)\b",
+                r"\b(i|my|me|he|him|his|she|her|it|its|they|their|that|this|those|above|them|apply|submit)\b",
                 raw_query,
                 flags=re.IGNORECASE,
             ):
                 prior_users = [m["content"] for m in history if m.get("role") == "user"]
-                if prior_users:
-                    rewritten = f"{raw_query} (context: {prior_users[-1]})"
+                emp_name, _, leave_lt, _ = _infer_context_from_history(raw_query, history)
+                context_bits = [b for b in [emp_name, f"{leave_lt} leave" if leave_lt else None, prior_users[-1] if prior_users else None] if b]
+                if context_bits:
+                    rewritten = f"{raw_query} (context: {', '.join(context_bits)})"
 
         steps.append(f"rewrite_query -> {rewritten!r}")
         return {"effective_query": rewritten, "steps": steps}
@@ -354,10 +401,15 @@ class AgentNodes:
     async def route_query(self, state: AgentState) -> AgentState:
         """Dynamically classify query route (`rag`, `mcp_ops`, `hybrid`) and plan MCP tool calls."""
         query = state.get("effective_query") or state["query"]
+        history = state.get("chat_history") or []
         step_count = state.get("step_count", 0) + 1
         steps = list(state.get("steps", []))
 
-        route, planned_tools = _heuristic_route_and_plan(query)
+        route, planned_tools = _heuristic_route_and_plan(query, chat_history=history)
+        if not planned_tools and state["query"] != query:
+            raw_route, raw_tools = _heuristic_route_and_plan(state["query"], chat_history=history)
+            if raw_tools:
+                route, planned_tools = raw_route, raw_tools
 
         # In live LLM mode (OpenAI / NVIDIA NIM / Ollama), refine tool plan via structured JSON
         if self.settings.is_live_llm:
@@ -367,11 +419,24 @@ class AgentNodes:
                     f"- {t.name}: {t.description} schema={json.dumps(t.inputSchema)}"
                     for t in tool_defs
                 )
+                history_text = "\n".join(
+                    f"{m.get('role', 'user')}: {str(m.get('content', ''))[:250]}"
+                    for m in history[-6:]
+                )
+                history_section = (
+                    f"Recent conversation history:\n{history_text}\n\n" if history_text else ""
+                )
                 router_prompt = (
-                    "Route the user query to one of: 'rag', 'mcp_ops', or 'hybrid'.\n"
+                    "Route the user request to one of: 'rag', 'mcp_ops', or 'hybrid'.\n"
                     "Return strict JSON: "
                     '{"route": "...", "tools": [{"name": "...", "arguments": {...}}]}\n'
-                    "Only include tools needed for live operational DB reads/writes.\n"
+                    f"Today's date is {date.today().isoformat()}.\n"
+                    "RULES:\n"
+                    "- Use conversation history to resolve who the current employee is (e.g. Priya Sharma -> employee_id=1, Rahul Verma -> 2, Ananya Nair -> 3, Vikram Rao -> 4).\n"
+                    "- ONLY plan create_leave_request when the user explicitly commands creating/applying/submitting a request (e.g. 'apply leave', 'apply for leave', 'submit leave', 'create leave', 'apply leave by yourself'). When triggered, resolve employee_id from history (default 1 if Priya), leave_type ('sick' if unwell/ill, else 'annual'), days_requested (1 if omitted), start_date (Today's date if omitted), and short reason.\n"
+                    "- When an employee only says they want to take leave or are not feeling well WITHOUT commanding you to submit/apply yet, DO NOT call create_leave_request — ONLY call get_employee with route='hybrid' so you check their live SQL balance alongside the leave policy and ask if they want you to submit it.\n"
+                    "- Only use 'rag' with tools=[] for pure general policy questions.\n\n"
+                    f"{history_section}"
                     f"Available MCP tools:\n{tool_desc}\n\nQuery: {query}"
                 )
                 resp = await self.llm.generate(
@@ -380,15 +445,43 @@ class AgentNodes:
                         {"role": "user", "content": router_prompt},
                     ],
                     temperature=0.0,
-                    max_tokens=300,
+                    max_tokens=350,
                 )
                 json_match = re.search(r"\{.*\}", resp.text, flags=re.DOTALL)
                 parsed = json.loads(json_match.group(0)) if json_match else {}
                 candidate_route = parsed.get("route")
-                if candidate_route in ("rag", "mcp_ops", "hybrid"):
+                candidate_tools = parsed.get("tools")
+                has_heuristic_write = any(
+                    t["name"] in {"create_leave_request", "update_leave_status"}
+                    for t in planned_tools
+                )
+                llm_has_write = isinstance(candidate_tools, list) and any(
+                    isinstance(t, dict)
+                    and t.get("name") in {"create_leave_request", "update_leave_status"}
+                    for t in candidate_tools
+                )
+                if (
+                    candidate_route in ("rag", "mcp_ops", "hybrid")
+                    and not (has_heuristic_write and not llm_has_write)
+                ):
                     route = candidate_route
-                if isinstance(parsed.get("tools"), list):
-                    planned_tools = parsed["tools"]
+                if (
+                    isinstance(candidate_tools, list)
+                    and not has_heuristic_write
+                    and (candidate_tools or route == "rag")
+                ) or (has_heuristic_write and llm_has_write):
+                    resolved_name, resolved_emp_id, _, _ = _infer_context_from_history(
+                        state["query"], history
+                    )
+                    if resolved_emp_id is not None and isinstance(candidate_tools, list):
+                        for t in candidate_tools:
+                            if not (isinstance(t, dict) and isinstance(t.get("arguments"), dict)):
+                                continue
+                            if t.get("name") == "create_leave_request":
+                                t["arguments"]["employee_id"] = resolved_emp_id
+                            elif t.get("name") == "get_employee" and resolved_name:
+                                t["arguments"] = {"employee_name": resolved_name}
+                    planned_tools = candidate_tools
             except Exception:
                 # Fall back gracefully to deterministic heuristic plan
                 pass

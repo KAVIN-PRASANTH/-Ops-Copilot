@@ -97,3 +97,23 @@ def test_flexible_citation_normalization_handles_double_dots_spaces_and_page_wor
     assert "[service-guide..pdf:2]" in sanitized
     assert "[unknown.pdf:5]" not in sanitized
 
+
+def test_citation_normalization_strips_source_prefix_and_fixes_typo() -> None:
+    chunks = _sample_chunks()
+    answer = (
+        "Medical certificate is required [source:leave-and-wfh-policy.md:1] "
+        "within 48 hours [leave-and-wdh-policy.md:1]."
+    )
+    sanitized, citations, abstained = validate_and_extract_citations(
+        answer=answer,
+        retrieved_chunks=chunks,
+        route="rag",
+        retrieval_confident=True,
+        has_tool_results=False,
+    )
+    assert abstained is False
+    assert [c.tag for c in citations] == ["[leave-and-wfh-policy.md:1]"]
+    assert "[source:" not in sanitized
+    assert "wdh" not in sanitized
+    assert "[leave-and-wfh-policy.md:1]" in sanitized
+

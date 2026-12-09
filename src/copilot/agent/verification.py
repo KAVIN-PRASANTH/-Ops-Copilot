@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 
 from copilot.db.repositories import OpsRepository
@@ -17,9 +18,9 @@ _CITATION_BRACKET_RE = re.compile(
 
 
 def _normalize_source_name(name: str) -> str:
-    """Normalize dots, whitespace, and casing so minor LLM filename variations match safely."""
-    collapsed = re.sub(r"\.+", ".", name.strip().lower())
-    return collapsed.strip("`\"' ")
+    """Normalize dots, whitespace, accidental 'source:' prefix, and casing."""
+    collapsed = re.sub(r"\.+", ".", name.strip().lower()).strip("`\"' ")
+    return re.sub(r"^source:\s*", "", collapsed)
 
 
 async def verify_mutating_tool_state(
@@ -128,7 +129,13 @@ def validate_and_extract_citations(
         raw_source = match.group(1)
         pages = [int(p.strip()) for p in match.group(2).split(",") if p.strip()]
 
-        resolved_source = norm_source_lookup.get(_normalize_source_name(raw_source), raw_source)
+        norm_input = _normalize_source_name(raw_source)
+        resolved_source = norm_source_lookup.get(norm_input)
+        if resolved_source is None:
+            close = difflib.get_close_matches(
+                norm_input, list(norm_source_lookup.keys()), n=1, cutoff=0.82
+            )
+            resolved_source = norm_source_lookup[close[0]] if close else raw_source
         matched_tags: list[str] = []
         for page in pages:
             key = (resolved_source, page)

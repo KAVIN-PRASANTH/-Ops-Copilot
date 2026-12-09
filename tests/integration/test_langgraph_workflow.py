@@ -114,3 +114,45 @@ async def test_sql_state_verification_detects_mismatched_db_state(copilot_app: A
     assert ver.passed is False
     assert "assertion failed" in ver.assertion_message.lower()
 
+
+@pytest.mark.asyncio
+async def test_multi_turn_first_person_sick_leave_flow(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+    history = [
+        {"role": "user", "content": "Show Priya Sharma leave balance"},
+        {"role": "assistant", "content": "Hi Priya! Annual leave: 14 days, Sick leave: 8 days."},
+    ]
+
+    # Turn 2: first-person sick leave inquiry checks employee balance + leave policy
+    turn2 = await container.agent.run(
+        request_id="lg-sick-2",
+        session_id="s-priya",
+        query="i want to take leave , i am not feeling well",
+        chat_history=history,
+    )
+    assert turn2["route"] == "hybrid"
+    assert any(
+        tc.tool_name == "get_employee" and tc.arguments.get("employee_name") == "Priya Sharma"
+        for tc in turn2["tool_calls"]
+    )
+
+    history.extend(
+        [
+            {"role": "user", "content": "i want to take leave , i am not feeling well"},
+            {"role": "assistant", "content": turn2["answer"]},
+        ]
+    )
+
+    # Turn 3: command "apply leave by your self" creates verified sick leave for Priya
+    turn3 = await container.agent.run(
+        request_id="lg-sick-3",
+        session_id="s-priya",
+        query="apply leave by your self",
+        chat_history=history,
+    )
+    assert turn3["route"] == "mcp_ops"
+    assert turn3["tool_calls"][0].tool_name == "create_leave_request"
+    assert turn3["tool_calls"][0].arguments["employee_id"] == 1
+    assert turn3["tool_calls"][0].arguments["leave_type"] == "sick"
+    assert turn3["state_verifications"][0].passed is True
+
