@@ -1,0 +1,151 @@
+"""Post-action SQL state-verification assertions and [source:page] citation guardrails."""
+
+from __future__ import annotations
+
+import re
+
+from copilot.db.repositories import OpsRepository
+from copilot.schemas.chat import ABSTENTION_TEXT, Citation
+from copilot.schemas.ingestion import DocumentChunk
+from copilot.schemas.mcp import MCPToolCallResult, StateVerificationResult
+
+_CITATION_TAG_RE = re.compile(r"\[([^\[\]:\s]+):(\d+)\]")
+
+
+async def verify_mutating_tool_state(
+    ops_repo: OpsRepository,
+    tool_result: MCPToolCallResult,
+) -> StateVerificationResult:
+    """Execute independent parameterized read-back SQL assertion after a mutating MCP call.
+
+    Confirms:
+    1. The target database record exists after mutation.
+    2. Every field in `expected_post_state["expected"]` matches persisted DB state.
+    3. An audit entry exists in `ops_audit_log` for traceability.
+    """
+    expected_spec = tool_result.expected_post_state or {}
+    entity_type = str(expected_spec.get("entity_type", "incident"))
+    entity_id = expected_spec.get("entity_id", "")
+    expected_fields: dict = expected_spec.get("expected", {})
+
+    if not tool_result.success:
+        return StateVerificationResult(
+            passed=False,
+            tool_name=tool_result.tool_name,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            expected_state=expected_fields,
+            actual_state={},
+            assertion_message=f"Tool execution failed before state verification: {tool_result.error}",
+        )
+
+    if entity_type == "incident":
+        actual_row = await ops_repo.get_incident(int(entity_id))
+    elif entity_type == "service":
+        actual_row = await ops_repo.get_service_health(str(entity_id))
+    else:
+        actual_row = None
+
+    if not actual_row:
+        return StateVerificationResult(
+            passed=False,
+            tool_name=tool_result.tool_name,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            expected_state=expected_fields,
+            actual_state={},
+            assertion_message=f"Post-action SQL read-back found no {entity_type} row for id={entity_id}",
+        )
+
+    mismatches: list[str] = []
+    actual_subset: dict = {}
+    for field, exp_val in expected_fields.items():
+        act_val = actual_row.get(field)
+        actual_subset[field] = act_val
+        if act_val != exp_val:
+            mismatches.append(f"{field}: expected={exp_val!r}, actual={act_val!r}")
+
+    audit_entries = await ops_repo.list_audit_log(
+        entity_type=entity_type,
+        entity_id=str(entity_id),
+        limit=1,
+    )
+    if not audit_entries:
+        mismatches.append("missing ops_audit_log entry")
+
+    passed = len(mismatches) == 0
+    msg = (
+        f"Verified {entity_type}#{entity_id} persisted state {actual_subset} + audit log"
+        if passed
+        else f"SQL state assertion failed for {entity_type}#{entity_id}: {'; '.join(mismatches)}"
+    )
+    return StateVerificationResult(
+        passed=passed,
+        tool_name=tool_result.tool_name,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        expected_state=expected_fields,
+        actual_state=actual_subset,
+        assertion_message=msg,
+    )
+
+
+def validate_and_extract_citations(
+    *,
+    answer: str,
+    retrieved_chunks: list[DocumentChunk],
+    route: str,
+    retrieval_confident: bool,
+    has_tool_results: bool,
+) -> tuple[str, list[Citation], bool]:
+    """Validate [source:page] inline citations against retrieved chunks and enforce abstention.
+
+    Returns: (sanitized_answer, valid_citations, abstained)
+    """
+    if answer.strip().lower() == ABSTENTION_TEXT:
+        return ABSTENTION_TEXT, [], True
+
+    chunk_index: dict[tuple[str, int], DocumentChunk] = {}
+    for chunk in retrieved_chunks:
+        key = (chunk.source, chunk.page)
+        if key not in chunk_index:
+            chunk_index[key] = chunk
+
+    found_tags = _CITATION_TAG_RE.findall(answer)
+    valid_citations: list[Citation] = []
+    seen_keys: set[tuple[str, int]] = set()
+    invalid_tags: list[str] = []
+
+    for source, page_str in found_tags:
+        page = int(page_str)
+        key = (source, page)
+        if key in chunk_index:
+            if key not in seen_keys:
+                chunk = chunk_index[key]
+                seen_keys.add(key)
+                valid_citations.append(
+                    Citation(
+                        tag=f"[{source}:{page}]",
+                        source=source,
+                        page=page,
+                        section=chunk.section,
+                        rerank_score=chunk.rerank_score,
+                        snippet=chunk.content[:180],
+                    )
+                )
+        else:
+            invalid_tags.append(f"[{source}:{page}]")
+
+    sanitized = answer
+    for bad_tag in invalid_tags:
+        sanitized = sanitized.replace(bad_tag, "").strip()
+
+    # For pure RAG queries, require confident retrieval AND >=1 valid [source:page] citation
+    if route == "rag" and (not retrieval_confident or not valid_citations):
+        return ABSTENTION_TEXT, [], True
+
+    # For hybrid queries where docs exist, ensure doc citations are valid; if neither docs nor tools succeeded, abstain
+    if route == "hybrid" and not valid_citations and not has_tool_results:
+        return ABSTENTION_TEXT, [], True
+
+    return sanitized, valid_citations, False

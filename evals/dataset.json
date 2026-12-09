@@ -1,0 +1,106 @@
+[
+  {
+    "id": "rag_pgpool_runbook",
+    "category": "rag",
+    "query": "How should we remediate payments-api high p99 latency and pgpool saturation?",
+    "metadata_filters": {"service": "payments-api"},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "incident-runbook.md", "page": 1}],
+    "expect_abstention": false,
+    "expected_keywords": ["pgpool", "1500ms", "idle"]
+  },
+  {
+    "id": "rag_hnsw_tuning_sop",
+    "category": "rag",
+    "query": "What hnsw.ef_search values are configured for pgvector queries and batch evals?",
+    "metadata_filters": {"doc_type": "sop"},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "postgres-pgvector-sop.md", "page": 1}],
+    "expect_abstention": false,
+    "expected_keywords": ["hnsw.ef_search", "40", "80"]
+  },
+  {
+    "id": "rag_pdf_oomkill_page1",
+    "category": "rag",
+    "query": "What pod memory limits and concurrency prevent vector-worker OOMKill in Kubernetes?",
+    "metadata_filters": {},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "k8s-architecture-guide.pdf", "page": 1}],
+    "expect_abstention": false,
+    "expected_keywords": ["requests.memory=1Gi", "limits.memory=2Gi", "PYTHONMALLOC"]
+  },
+  {
+    "id": "rag_pdf_redis_page3",
+    "category": "rag",
+    "query": "How does Redis semantic cache handle similarity thresholds and circuit breaking?",
+    "metadata_filters": {},
+    "expected_route": "rag",
+    "expected_citations": [{"source": "k8s-architecture-guide.pdf", "page": 3}],
+    "expect_abstention": false,
+    "expected_keywords": ["0.95", "circuit breaker"]
+  },
+  {
+    "id": "abstention_out_of_domain",
+    "category": "abstention",
+    "query": "What is the corporate cafeteria vegan pizza menu and Tuesday shuttle schedule?",
+    "metadata_filters": {},
+    "expected_route": "rag",
+    "expected_citations": [],
+    "expect_abstention": true,
+    "expected_keywords": ["insufficient evidence in docs"]
+  },
+  {
+    "id": "mcp_read_incidents",
+    "category": "mcp_read",
+    "query": "List open incidents for payments-api",
+    "metadata_filters": {},
+    "expected_route": "mcp_ops",
+    "expected_tools": ["list_incidents"],
+    "expected_tool_args_subset": {"status": "open", "service_name": "payments-api"},
+    "expected_keywords": ["101", "payments-api"]
+  },
+  {
+    "id": "mcp_read_service_health",
+    "category": "mcp_read",
+    "query": "Check service health for auth-gateway",
+    "metadata_filters": {},
+    "expected_route": "mcp_ops",
+    "expected_tools": ["get_service_health"],
+    "expected_tool_args_subset": {"service_name": "auth-gateway"},
+    "expected_keywords": ["healthy", "v4.8.0"]
+  },
+  {
+    "id": "mcp_write_acknowledge",
+    "category": "mcp_write",
+    "query": "Acknowledge incident #101 and assign owner alice-sre",
+    "metadata_filters": {},
+    "expected_route": "mcp_ops",
+    "expected_tools": ["acknowledge_alert"],
+    "expected_tool_args_subset": {"incident_id": 101, "owner": "alice-sre"},
+    "expect_state_verification_pass": true,
+    "expected_keywords": ["acknowledged", "alice-sre"]
+  },
+  {
+    "id": "mcp_write_update_status",
+    "category": "mcp_write",
+    "query": "Update incident #101 status to mitigating after pgpool drain",
+    "metadata_filters": {},
+    "expected_route": "mcp_ops",
+    "expected_tools": ["update_incident_status"],
+    "expected_tool_args_subset": {"incident_id": 101, "new_status": "mitigating"},
+    "expect_state_verification_pass": true,
+    "expected_keywords": ["mitigating"]
+  },
+  {
+    "id": "hybrid_health_and_runbook",
+    "category": "hybrid",
+    "query": "Check service health for payments-api and summarize the runbook triggers for P1 escalation",
+    "metadata_filters": {},
+    "expected_route": "hybrid",
+    "expected_citations": [{"source": "incident-runbook.md", "page": 2}],
+    "expected_tools": ["get_service_health"],
+    "expected_tool_args_subset": {"service_name": "payments-api"},
+    "expected_keywords": ["payments-api", "degraded"]
+  }
+]
+

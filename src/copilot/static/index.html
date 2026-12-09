@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise Knowledge &amp; Ops Copilot</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    header {
+      padding: 1rem 1.5rem; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem;
+    }
+    header h1 { margin: 0; font-size: 1.15rem; color: var(--accent); }
+    .badge {
+      font-size: 0.75rem; padding: 0.25rem 0.6rem; border-radius: 999px;
+      background: #1e293b; border: 1px solid var(--border); color: var(--muted);
+    }
+    main {
+      max-width: 1200px; margin: 0 auto; padding: 1.25rem;
+      display: grid; grid-template-columns: 2fr 1fr; gap: 1rem;
+    }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 1rem; margin-bottom: 1rem;
+    }
+    .card h2 { margin: 0 0 0.75rem; font-size: 0.95rem; color: var(--accent); }
+    textarea, input, select {
+      width: 100%; background: #0f172a; color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem; font-size: 0.9rem;
+    }
+    .row { display: flex; gap: 0.5rem; margin-top: 0.5rem; flex-wrap: wrap; }
+    button {
+      background: var(--accent); color: #082f49; border: none; border-radius: 6px;
+      padding: 0.55rem 0.95rem; font-weight: 600; cursor: pointer; font-size: 0.85rem;
+    }
+    button.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+    .answer {
+      white-space: pre-wrap; background: #0f172a; border: 1px solid var(--border);
+      border-radius: 8px; padding: 0.85rem; min-height: 110px; font-size: 0.92rem;
+    }
+    .log-list {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem;
+      max-height: 260px; overflow-y: auto; background: #0f172a; padding: 0.65rem;
+      border-radius: 6px; border: 1px solid var(--border);
+    }
+    .pill-ok { color: var(--ok); }
+    .pill-err { color: var(--err); }
+    .pill-warn { color: var(--warn); }
+    .cit-item { padding: 0.45rem; border-bottom: 1px solid var(--border); font-size: 0.82rem; }
+    .cit-item:last-child { border-bottom: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Enterprise Knowledge &amp; Ops Copilot</h1>
+    <div class="row" style="margin:0">
+      <span id="healthBadge" class="badge">Checking health...</span>
+      <span class="badge">Hybrid RAG (pgvector HNSW + BM25 + RRF)</span>
+      <span class="badge">LangGraph + POST /mcp</span>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <div class="card">
+        <h2>Ask Copilot (SSE Step + Token Stream)</h2>
+        <textarea id="queryInput" rows="3" placeholder="Ask about runbooks, service health, or mutate incident state..."></textarea>
+        <div class="row">
+          <input id="filterService" placeholder="Optional metadata filter service (e.g. payments-api)" style="flex:1" />
+          <button onclick="sendStream()">Stream Query</button>
+        </div>
+        <div class="row">
+          <button class="secondary" onclick="preset('How do we mitigate payments-api pgpool saturation and high p99 latency?', 'payments-api')">Hybrid RAG (Cit)</button>
+          <button class="secondary" onclick="preset('List open incidents and get service health for payments-api', '')">MCP Read SQL</button>
+          <button class="secondary" onclick="preset('Update incident #101 status to mitigating due to pgpool drain', '')">MCP Write + Verify</button>
+          <button class="secondary" onclick="preset('What is the corporate cafeteria vegan pizza schedule?', '')">Abstention Gate</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Grounded Answer</h2>
+        <div id="answerBox" class="answer">Submit a query to observe live SSE token streaming...</div>
+        <div id="citationsBox" style="margin-top:0.75rem;"></div>
+      </div>
+
+      <div class="card">
+        <h2>LangGraph &amp; MCP Execution Trace</h2>
+        <div id="traceLog" class="log-list">Waiting for query...</div>
+      </div>
+    </section>
+
+    <aside>
+      <div class="card">
+        <h2>Per-Query Telemetry</h2>
+        <div id="telemetryBox" class="log-list">No query run yet.</div>
+      </div>
+      <div class="card">
+        <h2>Live Operational Incidents (SQL)</h2>
+        <button class="secondary" onclick="refreshOps()" style="margin-bottom:0.6rem;">Refresh Ops State</button>
+        <div id="incidentsBox" class="log-list">Loading...</div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    function preset(q, svc) {
+      document.getElementById('queryInput').value = q;
+      document.getElementById('filterService').value = svc;
+    }
+
+    async function refreshHealth() {
+      const r = await fetch('/health');
+      const d = await r.json();
+      document.getElementById('healthBadge').textContent =
+        `${d.status.toUpperCase()} | DB=${d.database_backend} | LLM=${d.llm_provider} | Docs=${d.documents_indexed}`;
+    }
+
+    async function refreshOps() {
+      const r = await fetch('/api/v1/ops/incidents');
+      const d = await r.json();
+      const box = document.getElementById('incidentsBox');
+      box.innerHTML = d.incidents.map(inc =>
+        `<div>#${inc.incident_id} [${inc.severity}] <b>${inc.service_name}</b> -> <span class="pill-warn">${inc.status}</span> (${inc.owner})</div>`
+      ).join('');
+    }
+
+    async function sendStream() {
+      const query = document.getElementById('queryInput').value.trim();
+      const svc = document.getElementById('filterService').value.trim();
+      if (!query) return;
+
+      const answerBox = document.getElementById('answerBox');
+      const citationsBox = document.getElementById('citationsBox');
+      const traceLog = document.getElementById('traceLog');
+      const telemetryBox = document.getElementById('telemetryBox');
+      answerBox.textContent = '';
+      citationsBox.innerHTML = '';
+      traceLog.innerHTML = '';
+      telemetryBox.textContent = 'Running...';
+
+      const metadata_filters = svc ? { service: svc } : {};
+      const resp = await fetch('/api/v1/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, metadata_filters, use_cache: true })
+      });
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let evt = 'message';
+          let dataStr = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) evt = line.slice(6).trim();
+            if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const payload = JSON.parse(dataStr);
+          if (evt === 'token') {
+            answerBox.textContent += payload.data.token;
+          } else if (evt === 'step') {
+            traceLog.innerHTML += `<div>[STEP] ${payload.data.node}: ${JSON.stringify(payload.data)}</div>`;
+          } else if (evt === 'retrieval') {
+            traceLog.innerHTML += `<div class="pill-ok">[RAG] confident=${payload.data.confident} top=${payload.data.top_score} chunks=${payload.data.chunks.map(c=>c.tag).join(', ')}</div>`;
+          } else if (evt === 'tool_call') {
+            traceLog.innerHTML += `<div class="pill-warn">[MCP] ${payload.data.tool_name} success=${payload.data.success}</div>`;
+          } else if (evt === 'verification') {
+            const cls = payload.data.passed ? 'pill-ok' : 'pill-err';
+            traceLog.innerHTML += `<div class="${cls}">[SQL-VERIFY] passed=${payload.data.passed}: ${payload.data.assertion_message}</div>`;
+          } else if (evt === 'citations') {
+            citationsBox.innerHTML = payload.data.citations.map(c =>
+              `<div class="cit-item"><b>${c.tag}</b> (${c.section}, score=${c.rerank_score}): ${c.snippet}...</div>`
+            ).join('');
+          } else if (evt === 'telemetry') {
+            telemetryBox.textContent = JSON.stringify(payload.data, null, 2);
+          } else if (evt === 'done') {
+            refreshOps();
+          }
+        }
+      }
+    }
+
+    refreshHealth();
+    refreshOps();
+  </script>
+</body>
+</html>
+

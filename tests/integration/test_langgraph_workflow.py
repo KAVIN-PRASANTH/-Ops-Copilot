@@ -1,0 +1,112 @@
+"""Integration tests for LangGraph routing, bounded retry, max-step guardrails, and SQL verification."""
+
+from typing import Any
+
+import pytest
+
+from copilot.agent.verification import verify_mutating_tool_state
+from copilot.schemas.mcp import MCPToolCallResult
+
+
+@pytest.mark.asyncio
+async def test_langgraph_hybrid_routing_and_sql_state_verification(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+
+    # Mutating workflow triggers POST /mcp call + independent SQL read-back verification
+    state = await container.agent.run(
+        request_id="lg-1",
+        session_id="s-lg",
+        query="Update incident #101 status to mitigating due to pgpool drain",
+    )
+    assert state["route"] == "mcp_ops"
+    assert len(state["tool_calls"]) == 1
+    assert state["tool_calls"][0].tool_name == "update_incident_status"
+    assert len(state["state_verifications"]) == 1
+    assert state["state_verifications"][0].passed is True
+    assert state["state_verifications"][0].actual_state["status"] == "mitigating"
+
+    # Audit log recorded the state transition
+    audits = await container.ops_repo.list_audit_log(entity_id="101")
+    assert len(audits) >= 1
+    assert audits[0]["new_state"]["status"] == "mitigating"
+
+
+@pytest.mark.asyncio
+async def test_langgraph_bounded_retry_recovers_from_transient_mcp_failure(
+    copilot_app: Any,
+) -> None:
+    container = copilot_app.state.container
+    original_call = container.mcp_client.call_tool
+    attempts = {"count": 0}
+
+    async def flaky_call(tool_name: str, arguments: dict, *, stream: bool = True) -> MCPToolCallResult:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return MCPToolCallResult(
+                tool_name=tool_name,
+                arguments=arguments,
+                success=False,
+                error="Transient HTTP 503",
+            )
+        return await original_call(tool_name, arguments, stream=stream)
+
+    container.mcp_client.call_tool = flaky_call
+    try:
+        state = await container.agent.run(
+            request_id="lg-retry",
+            session_id="s-retry",
+            query="Check service health for auth-gateway",
+        )
+        assert attempts["count"] == 2
+        assert state["retry_count"] == 1
+        assert any(tc.success for tc in state["tool_calls"])
+    finally:
+        container.mcp_client.call_tool = original_call
+
+
+@pytest.mark.asyncio
+async def test_langgraph_max_steps_guardrail_halts_infinite_failures(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+    original_call = container.mcp_client.call_tool
+
+    async def always_fail(tool_name: str, arguments: dict, *, stream: bool = True) -> MCPToolCallResult:
+        _ = stream
+        return MCPToolCallResult(
+            tool_name=tool_name,
+            arguments=arguments,
+            success=False,
+            error="Persistent DB timeout",
+        )
+
+    container.mcp_client.call_tool = always_fail
+    try:
+        state = await container.agent.run(
+            request_id="lg-halt",
+            session_id="s-halt",
+            query="Check service health for payments-api",
+        )
+        assert state["retry_count"] <= container.settings.agent_max_retries
+        assert state["step_count"] <= container.settings.agent_max_steps + 2
+    finally:
+        container.mcp_client.call_tool = original_call
+
+
+@pytest.mark.asyncio
+async def test_sql_state_verification_detects_mismatched_db_state(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+    fake_result = MCPToolCallResult(
+        tool_name="update_incident_status",
+        arguments={"incident_id": 101, "new_status": "resolved"},
+        success=True,
+        mutating=True,
+        expected_post_state={
+            "entity_type": "incident",
+            "entity_id": 101,
+            "expected": {"status": "resolved"},
+        },
+    )
+    # Incident 101 in DB is currently "open", NOT "resolved"
+    ver = await verify_mutating_tool_state(container.ops_repo, fake_result)
+    assert ver.passed is False
+    assert "assertion failed" in ver.assertion_message.lower()
+
