@@ -31,6 +31,9 @@ class AgentState(TypedDict, total=False):
     pending_tool_idx: int
     step_count: int
     retry_count: int
+    replan_round: int
+    max_replan_rounds: int
+    needs_more_planning: bool
     needs_tool_retry: bool
     guardrail_halted: bool
     steps: list[str]

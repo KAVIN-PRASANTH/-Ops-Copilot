@@ -263,6 +263,58 @@ def _heuristic_route_and_plan(
     return "rag", []
 
 
+def _format_tool_descriptions(tool_defs: list[Any]) -> str:
+    return "\n".join(
+        f"- {t.name}: {t.description} schema={json.dumps(t.inputSchema)}"
+        for t in tool_defs
+    )
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    json_match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if not json_match:
+        return {}
+    try:
+        parsed = json.loads(json_match.group(0))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _filter_valid_tools(raw_tools: Any, valid_names: set[str]) -> list[dict[str, Any]]:
+    if not isinstance(raw_tools, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or name not in valid_names:
+            continue
+        args = item.get("arguments")
+        cleaned.append(
+            {"name": name, "arguments": dict(args) if isinstance(args, dict) else {}}
+        )
+    return cleaned
+
+
+def _format_tool_calls_summary(
+    tool_calls: list[MCPToolCallResult],
+    verifications: list | None = None,
+) -> str:
+    lines: list[str] = []
+    for tc in tool_calls:
+        status_label = "OK" if tc.success else f"ERROR: {tc.error}"
+        lines.append(
+            f"- {tc.tool_name}({json.dumps(tc.arguments)}) -> {status_label}: {json.dumps(tc.data)}"
+        )
+    for ver in verifications or []:
+        lines.append(
+            f"- SQL_STATE_VERIFICATION[{ver.tool_name}]: passed={ver.passed} | {ver.assertion_message}"
+        )
+    return "\n".join(lines) if lines else "None"
+
+
 def build_rag_synthesis_messages(
     *,
     query: str,
@@ -284,17 +336,7 @@ def build_rag_synthesis_messages(
     ]
     evidence_block = "\n\n".join(evidence_lines) if evidence_lines else "None"
 
-    tool_summaries: list[str] = []
-    for tc in tool_calls:
-        status_label = "OK" if tc.success else f"ERROR: {tc.error}"
-        tool_summaries.append(
-            f"- {tc.tool_name}({json.dumps(tc.arguments)}) -> {status_label}: {json.dumps(tc.data)}"
-        )
-    for ver in verifications:
-        tool_summaries.append(
-            f"- SQL_STATE_VERIFICATION[{ver.tool_name}]: passed={ver.passed} | {ver.assertion_message}"
-        )
-    tools_block = "\n".join(tool_summaries) if tool_summaries else "None"
+    tools_block = _format_tool_calls_summary(tool_calls, verifications)
 
     example_tag = chunks[0].citation_tag if chunks else "[source:page]"
     system_prompt = (
@@ -399,7 +441,7 @@ class AgentNodes:
         return {"effective_query": rewritten, "steps": steps}
 
     async def route_query(self, state: AgentState) -> AgentState:
-        """Dynamically classify query route (`rag`, `mcp_ops`, `hybrid`) and plan MCP tool calls."""
+        """Dynamically classify query route (`rag`, `mcp_ops`, `hybrid`) and plan known upfront tools."""
         query = state.get("effective_query") or state["query"]
         history = state.get("chat_history") or []
         step_count = state.get("step_count", 0) + 1
@@ -410,15 +452,14 @@ class AgentNodes:
             raw_route, raw_tools = _heuristic_route_and_plan(state["query"], chat_history=history)
             if raw_tools:
                 route, planned_tools = raw_route, raw_tools
+        needs_more_planning = False
 
-        # In live LLM mode (OpenAI / NVIDIA NIM / Ollama), refine tool plan via structured JSON
+        # In live LLM mode (OpenAI / NVIDIA NIM / Ollama), plan upfront tools via structured JSON
         if self.settings.is_live_llm:
             try:
                 tool_defs = await self.mcp_client.list_tools()
-                tool_desc = "\n".join(
-                    f"- {t.name}: {t.description} schema={json.dumps(t.inputSchema)}"
-                    for t in tool_defs
-                )
+                valid_names = {t.name for t in tool_defs}
+                tool_desc = _format_tool_descriptions(tool_defs)
                 history_text = "\n".join(
                     f"{m.get('role', 'user')}: {str(m.get('content', ''))[:250]}"
                     for m in history[-6:]
@@ -429,13 +470,15 @@ class AgentNodes:
                 router_prompt = (
                     "Route the user request to one of: 'rag', 'mcp_ops', or 'hybrid'.\n"
                     "Return strict JSON: "
-                    '{"route": "...", "tools": [{"name": "...", "arguments": {...}}]}\n'
+                    '{"route": "...", "tools": [{"name": "...", "arguments": {...}}], "has_more_steps": false}\n'
                     f"Today's date is {date.today().isoformat()}.\n"
                     "RULES:\n"
                     "- Use conversation history to resolve who the current employee is (e.g. Priya Sharma -> employee_id=1, Rahul Verma -> 2, Ananya Nair -> 3, Vikram Rao -> 4).\n"
+                    "- ONLY plan tools whose required arguments are ALREADY known right now from the query, history, or defaults. NEVER guess missing IDs (like request_id or unknown employee_id).\n"
+                    "- If additional dependent tools will still be needed AFTER these tools return their outputs, set 'has_more_steps': true (otherwise false).\n"
                     "- ONLY plan create_leave_request when the user explicitly commands creating/applying/submitting a request (e.g. 'apply leave', 'apply for leave', 'submit leave', 'create leave', 'apply leave by yourself'). When triggered, resolve employee_id from history (default 1 if Priya), leave_type ('sick' if unwell/ill, else 'annual'), days_requested (1 if omitted), start_date (Today's date if omitted), and short reason.\n"
                     "- When an employee only says they want to take leave or are not feeling well WITHOUT commanding you to submit/apply yet, DO NOT call create_leave_request — ONLY call get_employee with route='hybrid' so you check their live SQL balance alongside the leave policy and ask if they want you to submit it.\n"
-                    "- Only use 'rag' with tools=[] for pure general policy questions.\n\n"
+                    "- Only use 'rag' with tools=[] and has_more_steps=false for pure general policy questions.\n\n"
                     f"{history_section}"
                     f"Available MCP tools:\n{tool_desc}\n\nQuery: {query}"
                 )
@@ -445,19 +488,18 @@ class AgentNodes:
                         {"role": "user", "content": router_prompt},
                     ],
                     temperature=0.0,
-                    max_tokens=350,
+                    max_tokens=450,
                 )
-                json_match = re.search(r"\{.*\}", resp.text, flags=re.DOTALL)
-                parsed = json.loads(json_match.group(0)) if json_match else {}
+                parsed = _parse_json_object(resp.text)
                 candidate_route = parsed.get("route")
-                candidate_tools = parsed.get("tools")
+                raw_candidate_tools = parsed.get("tools")
+                candidate_tools = _filter_valid_tools(raw_candidate_tools, valid_names)
                 has_heuristic_write = any(
                     t["name"] in {"create_leave_request", "update_leave_status"}
                     for t in planned_tools
                 )
-                llm_has_write = isinstance(candidate_tools, list) and any(
-                    isinstance(t, dict)
-                    and t.get("name") in {"create_leave_request", "update_leave_status"}
+                llm_has_write = any(
+                    t["name"] in {"create_leave_request", "update_leave_status"}
                     for t in candidate_tools
                 )
                 if (
@@ -465,23 +507,26 @@ class AgentNodes:
                     and not (has_heuristic_write and not llm_has_write)
                 ):
                     route = candidate_route
-                if (
-                    isinstance(candidate_tools, list)
-                    and not has_heuristic_write
-                    and (candidate_tools or route == "rag")
-                ) or (has_heuristic_write and llm_has_write):
+                accept_candidate = isinstance(raw_candidate_tools, list) and (
+                    (not has_heuristic_write and (bool(candidate_tools) or route == "rag"))
+                    or (has_heuristic_write and llm_has_write)
+                )
+                if accept_candidate:
                     resolved_name, resolved_emp_id, _, _ = _infer_context_from_history(
                         state["query"], history
                     )
-                    if resolved_emp_id is not None and isinstance(candidate_tools, list):
+                    if resolved_emp_id is not None:
                         for t in candidate_tools:
-                            if not (isinstance(t, dict) and isinstance(t.get("arguments"), dict)):
-                                continue
-                            if t.get("name") == "create_leave_request":
+                            if t["name"] == "create_leave_request" and not t["arguments"].get("employee_id"):
                                 t["arguments"]["employee_id"] = resolved_emp_id
-                            elif t.get("name") == "get_employee" and resolved_name:
+                            elif t["name"] == "get_employee" and resolved_name and not (
+                                t["arguments"].get("employee_name") or t["arguments"].get("employee_id")
+                            ):
                                 t["arguments"] = {"employee_name": resolved_name}
                     planned_tools = candidate_tools
+                    needs_more_planning = bool(parsed.get("has_more_steps", False)) and bool(
+                        planned_tools
+                    )
             except Exception:
                 # Fall back gracefully to deterministic heuristic plan
                 pass
@@ -495,6 +540,8 @@ class AgentNodes:
             "pending_tool_idx": 0,
             "step_count": step_count,
             "retry_count": state.get("retry_count", 0),
+            "replan_round": 0,
+            "needs_more_planning": needs_more_planning,
             "needs_tool_retry": False,
             "guardrail_halted": False,
             "steps": steps,
@@ -591,6 +638,7 @@ class AgentNodes:
                 "retry_count": retry_count,
                 "pending_tool_idx": idx + 1,
                 "needs_tool_retry": False,
+                "needs_more_planning": True,
                 "tool_calls": tool_calls,
                 "last_tool_call": result,
                 "mcp_ms": state.get("mcp_ms", 0.0) + elapsed_ms,
@@ -646,6 +694,89 @@ class AgentNodes:
             "needs_tool_retry": needs_retry,
             "state_verifications": verifications,
             "verification_ms": state.get("verification_ms", 0.0) + ver_ms,
+            "steps": steps,
+        }
+
+    async def plan_next_tools(self, state: AgentState) -> AgentState:
+        """Wave-Based ReAct: inspect executed tool outputs and plan remaining dependent tools."""
+        step_count = state.get("step_count", 0) + 1
+        replan_round = state.get("replan_round", 0) + 1
+        max_replan = state.get("max_replan_rounds", self.settings.agent_max_replan_rounds)
+        steps = list(state.get("steps", []))
+
+        if not self.settings.is_live_llm or replan_round > max_replan:
+            steps.append("plan_next_tools -> skipped (replan disabled or max rounds reached)")
+            return {
+                "step_count": step_count,
+                "replan_round": replan_round,
+                "planned_tools": [],
+                "pending_tool_idx": 0,
+                "needs_more_planning": False,
+                "needs_tool_retry": False,
+                "steps": steps,
+            }
+
+        query = state.get("effective_query") or state["query"]
+        tool_calls = state.get("tool_calls", [])
+        verifications = state.get("state_verifications", [])
+        next_tools: list[dict[str, Any]] = []
+        has_more_steps = False
+        prompt_tokens = 0
+        completion_tokens = 0
+        llm_ms = 0.0
+
+        try:
+            tool_defs = await self.mcp_client.list_tools()
+            valid_names = {t.name for t in tool_defs}
+            tool_desc = _format_tool_descriptions(tool_defs)
+            executed_summary = _format_tool_calls_summary(tool_calls, verifications)
+            replan_prompt = (
+                "You are planning the next wave of MCP tool calls based on tools ALREADY executed.\n"
+                "Return strict JSON: "
+                '{"tools": [{"name": "...", "arguments": {...}}], "has_more_steps": false}\n'
+                f"Today's date is {date.today().isoformat()}.\n"
+                "RULES:\n"
+                "- Use real IDs/values from ALREADY EXECUTED TOOLS below to fill parameters for remaining dependent tools.\n"
+                "- Do NOT repeat tools that already succeeded.\n"
+                "- If all needed data is gathered (or an unrecoverable error occurred), return {\"tools\": [], \"has_more_steps\": false}.\n"
+                "- Only set 'has_more_steps': true if another wave will still be needed AFTER these tools run.\n\n"
+                f"User query: {query}\n\n"
+                f"ALREADY EXECUTED TOOLS:\n{executed_summary}\n\n"
+                f"Available MCP tools:\n{tool_desc}"
+            )
+            t0 = time.perf_counter()
+            resp = await self.llm.generate(
+                [
+                    {"role": "system", "content": "You are a strict JSON ReAct next-step tool planner."},
+                    {"role": "user", "content": replan_prompt},
+                ],
+                temperature=0.0,
+                max_tokens=450,
+            )
+            llm_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            prompt_tokens = resp.prompt_tokens
+            completion_tokens = resp.completion_tokens
+            parsed = _parse_json_object(resp.text)
+            next_tools = _filter_valid_tools(parsed.get("tools"), valid_names)
+            has_more_steps = bool(parsed.get("has_more_steps", False)) and bool(next_tools)
+        except Exception:
+            next_tools = []
+            has_more_steps = False
+
+        steps.append(
+            f"plan_next_tools -> round={replan_round}, next_tools={[t['name'] for t in next_tools]}"
+        )
+        return {
+            "step_count": step_count,
+            "replan_round": replan_round,
+            "planned_tools": next_tools,
+            "pending_tool_idx": 0,
+            "retry_count": 0,
+            "needs_tool_retry": False,
+            "needs_more_planning": has_more_steps,
+            "prompt_tokens": state.get("prompt_tokens", 0) + prompt_tokens,
+            "completion_tokens": state.get("completion_tokens", 0) + completion_tokens,
+            "llm_ms": state.get("llm_ms", 0.0) + llm_ms,
             "steps": steps,
         }
 

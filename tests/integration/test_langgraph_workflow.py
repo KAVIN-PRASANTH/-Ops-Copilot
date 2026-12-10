@@ -1,10 +1,14 @@
 """Integration tests for LangGraph routing, bounded retry, max-step guardrails, and SQL verification."""
 
+import json
+import re
 from typing import Any
 
 import pytest
 
+from copilot.agent.graph import CopilotAgentRunner
 from copilot.agent.verification import verify_mutating_tool_state
+from copilot.providers.llm import LLMResponse
 from copilot.schemas.mcp import MCPToolCallResult
 
 
@@ -155,4 +159,173 @@ async def test_multi_turn_first_person_sick_leave_flow(copilot_app: Any) -> None
     assert turn3["tool_calls"][0].arguments["employee_id"] == 1
     assert turn3["tool_calls"][0].arguments["leave_type"] == "sick"
     assert turn3["state_verifications"][0].passed is True
+
+
+class _ScriptedWaveReActLLM:
+    """Fake live LLM verifying 2-wave ReAct chaining (T1/T2 -> observe -> T3/T4)."""
+
+    def __init__(self, *, infinite_replan: bool = False) -> None:
+        self.model_name = "scripted-react-llm"
+        self.infinite_replan = infinite_replan
+        self.replan_prompts: list[str] = []
+
+    async def embed_texts(self, texts: list[str], *, input_type: str = "query") -> tuple[list[list[float]], int]:
+        raise NotImplementedError("Not used by agent runner tests")
+
+    async def generate(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 700,
+    ) -> LLMResponse:
+        _ = (temperature, max_tokens)
+        sys_msg = messages[0]["content"]
+        user_msg = messages[-1]["content"]
+
+        if "strict JSON query router" in sys_msg:
+            return LLMResponse(
+                text=json.dumps(
+                    {
+                        "route": "mcp_ops",
+                        "tools": [
+                            {"name": "get_employee", "arguments": {"employee_name": "Rahul Verma"}},
+                            {
+                                "name": "list_leave_requests",
+                                "arguments": {"status": "pending", "department": "engineering"},
+                            },
+                        ],
+                        "has_more_steps": True,
+                    }
+                ),
+                prompt_tokens=40,
+                completion_tokens=25,
+                model=self.model_name,
+            )
+
+        if "ReAct next-step tool planner" in sys_msg:
+            self.replan_prompts.append(user_msg)
+            if self.infinite_replan:
+                return LLMResponse(
+                    text=json.dumps(
+                        {
+                            "tools": [
+                                {"name": "get_employee", "arguments": {"employee_name": "Rahul Verma"}}
+                            ],
+                            "has_more_steps": True,
+                        }
+                    ),
+                    prompt_tokens=30,
+                    completion_tokens=20,
+                    model=self.model_name,
+                )
+
+            # Extract manager name & request_id dynamically from ALREADY EXECUTED TOOLS
+            mgr_match = re.search(r'"manager_name":\s*"([^"]+)"', user_msg)
+            req_match = re.search(r'"request_id":\s*(\d+)', user_msg)
+            manager_name = mgr_match.group(1) if mgr_match else ""
+            request_id = int(req_match.group(1)) if req_match else 0
+            return LLMResponse(
+                text=json.dumps(
+                    {
+                        "tools": [
+                            {
+                                "name": "update_leave_status",
+                                "arguments": {
+                                    "request_id": request_id,
+                                    "new_status": "approved",
+                                    "reviewed_by": "vikram-mgr",
+                                },
+                            },
+                            {"name": "get_employee", "arguments": {"employee_name": manager_name}},
+                        ],
+                        "has_more_steps": False,
+                    }
+                ),
+                prompt_tokens=50,
+                completion_tokens=35,
+                model=self.model_name,
+            )
+
+        return LLMResponse(
+            text="Rahul Verma's request #102 was approved and manager Vikram Rao's record was checked.",
+            prompt_tokens=60,
+            completion_tokens=20,
+            model=self.model_name,
+        )
+
+
+@pytest.mark.asyncio
+async def test_wave_react_chains_dependent_tools_across_waves(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+    live_settings = container.settings.model_copy(
+        update={
+            "llm_provider": "openai",
+            "openai_api_key": "test-key",
+            "agent_max_steps": 12,
+            "agent_max_replan_rounds": 3,
+        }
+    )
+    scripted_llm = _ScriptedWaveReActLLM()
+    runner = CopilotAgentRunner(
+        settings=live_settings,
+        llm=scripted_llm,  # type: ignore[arg-type]
+        retriever=container.retriever,
+        mcp_client=container.mcp_client,
+        ops_repo=container.ops_repo,
+    )
+
+    state = await runner.run(
+        request_id="wave-1",
+        session_id="s-wave",
+        query="Approve Rahul Verma's pending leave request and check his manager's record",
+    )
+
+    assert len(scripted_llm.replan_prompts) == 1
+    assert "Vikram Rao" in scripted_llm.replan_prompts[0]
+    assert "102" in scripted_llm.replan_prompts[0]
+
+    assert [tc.tool_name for tc in state["tool_calls"]] == [
+        "get_employee",
+        "list_leave_requests",
+        "update_leave_status",
+        "get_employee",
+    ]
+    assert all(tc.success for tc in state["tool_calls"])
+    assert state["tool_calls"][2].arguments["request_id"] == 102
+    assert state["tool_calls"][3].arguments["employee_name"] == "Vikram Rao"
+    assert state["replan_round"] == 1
+    assert len(state["state_verifications"]) == 1
+    assert state["state_verifications"][0].passed is True
+
+
+@pytest.mark.asyncio
+async def test_wave_react_respects_max_replan_rounds_guardrail(copilot_app: Any) -> None:
+    container = copilot_app.state.container
+    live_settings = container.settings.model_copy(
+        update={
+            "llm_provider": "openai",
+            "openai_api_key": "test-key",
+            "agent_max_steps": 12,
+            "agent_max_replan_rounds": 2,
+        }
+    )
+    scripted_llm = _ScriptedWaveReActLLM(infinite_replan=True)
+    runner = CopilotAgentRunner(
+        settings=live_settings,
+        llm=scripted_llm,  # type: ignore[arg-type]
+        retriever=container.retriever,
+        mcp_client=container.mcp_client,
+        ops_repo=container.ops_repo,
+    )
+
+    state = await runner.run(
+        request_id="wave-cap",
+        session_id="s-wave-cap",
+        query="Look up Rahul Verma repeatedly",
+    )
+
+    assert state["replan_round"] == 2
+    assert len(state["tool_calls"]) == 4
+
 

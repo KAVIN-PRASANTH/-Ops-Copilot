@@ -84,8 +84,9 @@ class Settings(BaseSettings):
 
     # LangGraph & MCP Guardrails
     mcp_server_url: str = "http://localhost:8000/mcp"
-    agent_max_steps: int = Field(default=6, ge=2, le=20)
+    agent_max_steps: int = Field(default=12, ge=2, le=30)
     agent_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_max_replan_rounds: int = Field(default=3, ge=0, le=8)
     enable_sql_state_verification: bool = True
 
     # Evals

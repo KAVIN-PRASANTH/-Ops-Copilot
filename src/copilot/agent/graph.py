@@ -29,16 +29,33 @@ def _route_after_rag(state: AgentState) -> str:
     if (
         state.get("route") == "hybrid"
         and state.get("planned_tools")
-        and state.get("step_count", 0) < state.get("max_steps", 6)
+        and state.get("step_count", 0) < state.get("max_steps", 12)
     ):
         return "execute_mcp_tools"
     return "synthesize_answer"
 
 
-def _route_after_mcp(state: AgentState) -> str:
+def _route_after_tool_batch(state: AgentState, *, allow_replan: bool) -> str:
+    """Route to next tool, Wave-Based ReAct replanning, or final synthesis."""
+    step_count = state.get("step_count", 0)
+    max_steps = state.get("max_steps", 12)
+    if step_count >= max_steps:
+        return "synthesize_answer"
+    if state.get("pending_tool_idx", 0) < len(state.get("planned_tools", [])):
+        return "execute_mcp_tools"
+    if (
+        allow_replan
+        and state.get("needs_more_planning", False)
+        and state.get("replan_round", 0) < state.get("max_replan_rounds", 3)
+    ):
+        return "plan_next_tools"
+    return "synthesize_answer"
+
+
+def _route_after_mcp(state: AgentState, *, allow_replan: bool = False) -> str:
     last_call = state.get("last_tool_call")
     step_count = state.get("step_count", 0)
-    max_steps = state.get("max_steps", 6)
+    max_steps = state.get("max_steps", 12)
 
     if state.get("needs_tool_retry") and step_count < max_steps:
         return "execute_mcp_tools"
@@ -51,23 +68,24 @@ def _route_after_mcp(state: AgentState) -> str:
     ):
         return "verify_sql_state"
 
-    if (
-        state.get("pending_tool_idx", 0) < len(state.get("planned_tools", []))
-        and step_count < max_steps
-    ):
-        return "execute_mcp_tools"
-
-    return "synthesize_answer"
+    return _route_after_tool_batch(state, allow_replan=allow_replan)
 
 
-def _route_after_verification(state: AgentState) -> str:
+def _route_after_verification(state: AgentState, *, allow_replan: bool = False) -> str:
     step_count = state.get("step_count", 0)
-    max_steps = state.get("max_steps", 6)
+    max_steps = state.get("max_steps", 12)
     if step_count >= max_steps:
         return "synthesize_answer"
     if state.get("needs_tool_retry"):
         return "execute_mcp_tools"
-    if state.get("pending_tool_idx", 0) < len(state.get("planned_tools", [])):
+    return _route_after_tool_batch(state, allow_replan=allow_replan)
+
+
+def _route_after_replan(state: AgentState) -> str:
+    if (
+        state.get("planned_tools")
+        and state.get("step_count", 0) < state.get("max_steps", 12)
+    ):
         return "execute_mcp_tools"
     return "synthesize_answer"
 
@@ -75,12 +93,14 @@ def _route_after_verification(state: AgentState) -> str:
 def build_copilot_graph(nodes: AgentNodes):
     """Compile the stateful LangGraph workflow."""
     builder = StateGraph(AgentState)
+    allow_replan = nodes.settings.is_live_llm
 
     builder.add_node("rewrite_query", nodes.rewrite_query)
     builder.add_node("route_query", nodes.route_query)
     builder.add_node("retrieve_rag", nodes.retrieve_rag)
     builder.add_node("execute_mcp_tools", nodes.execute_mcp_tools)
     builder.add_node("verify_sql_state", nodes.verify_sql_state)
+    builder.add_node("plan_next_tools", nodes.plan_next_tools)
     builder.add_node("synthesize_answer", nodes.synthesize_answer)
     builder.add_node("citation_guardrail", nodes.citation_guardrail)
 
@@ -105,16 +125,26 @@ def build_copilot_graph(nodes: AgentNodes):
     )
     builder.add_conditional_edges(
         "execute_mcp_tools",
-        _route_after_mcp,
+        lambda state: _route_after_mcp(state, allow_replan=allow_replan),
         {
             "execute_mcp_tools": "execute_mcp_tools",
             "verify_sql_state": "verify_sql_state",
+            "plan_next_tools": "plan_next_tools",
             "synthesize_answer": "synthesize_answer",
         },
     )
     builder.add_conditional_edges(
         "verify_sql_state",
-        _route_after_verification,
+        lambda state: _route_after_verification(state, allow_replan=allow_replan),
+        {
+            "execute_mcp_tools": "execute_mcp_tools",
+            "plan_next_tools": "plan_next_tools",
+            "synthesize_answer": "synthesize_answer",
+        },
+    )
+    builder.add_conditional_edges(
+        "plan_next_tools",
+        _route_after_replan,
         {
             "execute_mcp_tools": "execute_mcp_tools",
             "synthesize_answer": "synthesize_answer",
@@ -169,10 +199,13 @@ class CopilotAgentRunner:
             "top_k": top_k or self.settings.rerank_top_k,
             "max_steps": self.settings.agent_max_steps,
             "max_retries": self.settings.agent_max_retries,
+            "max_replan_rounds": self.settings.agent_max_replan_rounds,
             "enable_sql_state_verification": self.settings.enable_sql_state_verification,
             "defer_llm_generation": defer_llm_generation,
             "step_count": 0,
             "retry_count": 0,
+            "replan_round": 0,
+            "needs_more_planning": False,
             "steps": [],
             "retrieved_chunks": [],
             "retrieval_confident": False,
